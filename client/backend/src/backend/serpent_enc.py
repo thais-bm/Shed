@@ -38,7 +38,7 @@ class SerpentProtocol:
                 "Chaves separadas: a chave que cifra nunca é a mesma que autentica.",
             )
 
-    def encrypt_message(self, plaintext: str) -> bytes:
+    def encrypt_message(self, plaintext: str, aad: bytes = b"") -> bytes:
         """
         Cifra o texto em modo CBC (que gera um IV aleatório de 16 bytes automaticamente) 
         e calcula o lacre de integridade HMAC de 32 bytes sobre o resultado. 
@@ -47,7 +47,7 @@ class SerpentProtocol:
         iv_and_ciphertext = serpent_cbc_encrypt(self.enc_key, plaintext)
         
         h = hmac.HMAC(self.mac_key, hashes.SHA256())
-        h.update(iv_and_ciphertext)
+        h.update(aad + iv_and_ciphertext)
         mac = h.finalize()
 
         if self._audit:
@@ -60,13 +60,13 @@ class SerpentProtocol:
                 f"Entrada (texto + cabeçalho anti-replay): {len(plaintext.encode('utf-8'))} bytes\n"
                 f"IV aleatório (16 B)   : {iv_gerado.hex()}\n"
                 f"Cifra Serpent-CBC     : {cifra_gerada.hex()[:40]}... ({len(cifra_gerada)} bytes)\n"
-                f"HMAC-SHA256 (32 B)    : {mac.hex()[:40]}... (calculado sobre IV + cifra)\n"
+                f"HMAC-SHA256 (32 B)    : {mac.hex()[:40]}... (calculado sobre AAD + IV + cifra)\n"
                 f"Pacote para a rede    : 16 + {len(cifra_gerada)} + 32 = {total} bytes",
             )
         
         return iv_and_ciphertext + mac
 
-    def decrypt_message(self, payload: bytes) -> str:
+    def decrypt_message(self, payload: bytes, aad: bytes = b"") -> str:
         """
         Recebe o pacote da rede e fatia o lacre MAC (últimos 32 bytes). O sistema recalcula 
         a assinatura e valida a integridade ANTES de tocar na cifra. Se a assinatura bater, 
@@ -88,7 +88,7 @@ class SerpentProtocol:
             )
         
         h = hmac.HMAC(self.mac_key, hashes.SHA256())
-        h.update(iv_and_ciphertext)
+        h.update(aad + iv_and_ciphertext)
         try:
             h.verify(mac_recebido)
             if self._audit:

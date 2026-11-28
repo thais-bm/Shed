@@ -5,10 +5,13 @@ import time
 from .crypto import ECDHManager, IdentityKeyManager
 from .audit import SecurityAuditor
 from .serpent_enc import SerpentProtocol
+from .key_rotations import KeyRotations
 
 # Tolerância máxima para timestamps no futuro (relógios dessincronizados).
 # Não há limite para mensagens "antigas": o Relé guarda mensagens offline (Store-and-Forward).
 MAX_FUTURE_SKEW_SECONDS = 300
+ROTATION_PACKET_MAGIC = b"SKR1"
+ROTATION_EPOCH_LENGTH = 8
 
 
 class ReplayError(ValueError):
@@ -30,6 +33,7 @@ class SecureSession:
         self.ecdh = ECDHManager()
         self.identity_manager = IdentityKeyManager()
         self.private_key, self.public_key = self.ecdh.generate_key_pair()
+        self.key_rotations = None
         # A chave efêmera não muda durante a sessão: exporta para PEM uma única vez
         self._public_key_pem = self.ecdh.export_public_key(self.public_key)
         self.session_key: bytes | None = None
@@ -57,6 +61,10 @@ class SecureSession:
         instance.peer_public_key_pem = peer_pub_pem
         instance.session_key = session_key
         instance.serpent = SerpentProtocol(session_key)
+        instance.key_rotations = KeyRotations(
+            session_key=session_key,
+            key_rotation_interval=3600,
+        )
         instance.send_seq = send_seq
         instance.recv_seq = recv_seq
         return instance
@@ -98,6 +106,10 @@ class SecureSession:
         self.peer_public_key_pem = peer_public_key_pem
         peer_public_key = self.ecdh.load_public_key(peer_public_key_pem)
         self.session_key = self.ecdh.derive_sym_key(self.private_key, peer_public_key)
+        self.key_rotations = KeyRotations(
+            session_key=self.session_key,
+            key_rotation_interval=3600,
+        )
         self.serpent = SerpentProtocol(self.session_key)
         self.send_seq = 0
         self.recv_seq = 0
@@ -125,6 +137,8 @@ class SecureSession:
     def encrypt(self, message: str) -> bytes:
         if not self.is_established:
             raise RuntimeError("A sessão segura ainda não foi estabelecida.")
+        epoch = self.key_rotations.rotate_keys()
+        protocol = self.key_rotations.get_protocol(epoch)
         self.send_seq += 1
         SecurityAuditor.log_step(
             "REPLAY",
@@ -137,13 +151,28 @@ class SecureSession:
             "sid": self._sender_id(self.get_public_key()),
             "text": message,
         }
-        return self.serpent.encrypt_message(json.dumps(envelope, separators=(",", ":")))
+        epoch_header = ROTATION_PACKET_MAGIC + epoch.to_bytes(ROTATION_EPOCH_LENGTH, "big")
+        encrypted_message = protocol.encrypt_message(
+            json.dumps(envelope, separators=(",", ":")),
+            aad=epoch_header,
+        )
+        return epoch_header + encrypted_message
 
     def decrypt(self, payload: bytes) -> str:
         if not self.is_established:
             raise RuntimeError("A sessão segura ainda não foi estabelecida.")
-        # O HMAC é validado antes de qualquer interpretação: seq/ts/sid são autênticos.
-        plaintext = self.serpent.decrypt_message(payload)
+        # A época vem antes da cifra e é autenticada como AAD pelo protocolo correspondente.
+        if payload.startswith(ROTATION_PACKET_MAGIC):
+            header_length = len(ROTATION_PACKET_MAGIC) + ROTATION_EPOCH_LENGTH
+            if len(payload) < header_length:
+                raise ValueError("Pacote de rotação corrompido ou muito pequeno.")
+            epoch_header = payload[:header_length]
+            epoch = int.from_bytes(payload[len(ROTATION_PACKET_MAGIC):header_length], "big")
+            protocol = self.key_rotations.get_protocol(epoch, cache=False)
+            plaintext = protocol.decrypt_message(payload[header_length:], aad=epoch_header)
+        else:
+            # Compatibilidade com pacotes enviados antes da rotação de chaves.
+            plaintext = self.serpent.decrypt_message(payload)
         try:
             envelope = json.loads(plaintext)
             seq, ts, sid, text = envelope["seq"], envelope["ts"], envelope["sid"], envelope["text"]
