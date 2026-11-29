@@ -6,12 +6,14 @@ from .crypto import ECDHManager, IdentityKeyManager
 from .audit import SecurityAuditor
 from .serpent_enc import SerpentProtocol
 from .key_rotations import KeyRotations
+from .relay_protection import ReplayWindow
 
 # Tolerância máxima para timestamps no futuro (relógios dessincronizados).
 # Não há limite para mensagens "antigas": o Relé guarda mensagens offline (Store-and-Forward).
 MAX_FUTURE_SKEW_SECONDS = 300
 ROTATION_PACKET_MAGIC = b"SKR1"
 ROTATION_EPOCH_LENGTH = 8
+REPLAY_WINDOW_SIZE = 64
 
 
 class ReplayError(ValueError):
@@ -25,8 +27,8 @@ class SecureSession:
 
     Proteção contra Replay: cada mensagem cifrada carrega, DENTRO do payload autenticado
     (Encrypt-then-MAC), um contador de sequência crescente por direção, um timestamp e o
-    identificador do remetente. O receptor só aceita sequências estritamente maiores que a
-    última recebida e rejeita mensagens refletidas de volta ao próprio remetente.
+    identificador do remetente. O receptor aceita mensagens fora de ordem dentro de uma janela
+    deslizante de 64 sequências, rejeitando duplicatas e mensagens antigas fora da janela.
     """
 
     def __init__(self):
@@ -41,6 +43,7 @@ class SecureSession:
         self.peer_public_key_pem: bytes | None = None  # Retém a chave para a impressão digital
         self.send_seq = 0  # Último número de sequência enviado
         self.recv_seq = 0  # Último número de sequência aceito do par
+        self.recv_window = ReplayWindow(REPLAY_WINDOW_SIZE)
 
     @classmethod
     def from_persisted_state(
@@ -50,6 +53,7 @@ class SecureSession:
         peer_pub_pem: bytes,
         send_seq: int = 0,
         recv_seq: int = 0,
+        recv_bitmap: int | None = None,
     ) -> "SecureSession":
         """Restaura uma sessão já estabelecida a partir do cofre SQLite local sem refazer ECDH."""
         instance = cls.__new__(cls)
@@ -67,6 +71,21 @@ class SecureSession:
         )
         instance.send_seq = send_seq
         instance.recv_seq = recv_seq
+        if recv_seq == 0:
+            instance.recv_window = ReplayWindow(REPLAY_WINDOW_SIZE)
+        else:
+            # Estados antigos só guardavam o maior contador; bloquear a janela ativa
+            # evita reaceitar sequências que não podem ser identificadas após a migração.
+            bitmap = (
+                (1 << REPLAY_WINDOW_SIZE) - 1
+                if recv_bitmap is None
+                else recv_bitmap
+            )
+            instance.recv_window = ReplayWindow(
+                REPLAY_WINDOW_SIZE,
+                highest=recv_seq,
+                bitmap=bitmap,
+            )
         return instance
 
     @property
@@ -176,7 +195,13 @@ class SecureSession:
         try:
             envelope = json.loads(plaintext)
             seq, ts, sid, text = envelope["seq"], envelope["ts"], envelope["sid"], envelope["text"]
-            if not isinstance(seq, int) or not isinstance(ts, int) or not isinstance(text, str):
+            if (
+                not isinstance(seq, int)
+                or isinstance(seq, bool)
+                or not isinstance(ts, int)
+                or isinstance(ts, bool)
+                or not isinstance(text, str)
+            ):
                 raise TypeError
         except (ValueError, KeyError, TypeError) as exc:
             self._reject("Payload sem cabeçalho anti-replay válido (seq/ts/sid).")
@@ -185,19 +210,25 @@ class SecureSession:
         if self.peer_public_key_pem is not None and sid != self._sender_id(self.peer_public_key_pem):
             self._reject("Mensagem não foi enviada pelo par desta sessão (possível reflexão).")
             raise ReplayError("Mensagem não foi enviada pelo par desta sessão (possível reflexão).")
-        if seq <= self.recv_seq:
-            self._reject(f"REPLAY DETECTADO: seq={seq} <= último aceito ({self.recv_seq}).")
-            raise ReplayError(f"Replay detectado: seq={seq} <= último aceito ({self.recv_seq}).")
         if ts > time.time() + MAX_FUTURE_SKEW_SECONDS:
             self._reject("Timestamp da mensagem está no futuro além da tolerância.")
             raise ReplayError("Timestamp da mensagem está no futuro além da tolerância.")
+        if seq <= 0 or not self.recv_window.accept(seq):
+            self._reject(
+                f"REPLAY DETECTADO: seq={seq} duplicada ou fora da janela "
+                f"(maior aceita={self.recv_window.highest}, janela={REPLAY_WINDOW_SIZE})."
+            )
+            raise ReplayError(
+                f"Replay detectado: seq={seq} duplicada ou fora da janela "
+                f"(maior aceita={self.recv_window.highest}, janela={REPLAY_WINDOW_SIZE})."
+            )
 
         SecurityAuditor.log_step(
             "REPLAY",
-            f"Anti-replay (recebimento): seq={seq} ACEITO (último aceito era {self.recv_seq}).",
+            f"Anti-replay (recebimento): seq={seq} ACEITO (maior aceita era {self.recv_seq}).",
             f"Remetente confere (sid {sid}) | timestamp={ts}",
         )
-        self.recv_seq = seq
+        self.recv_seq = self.recv_window.highest
         return text
 
     @staticmethod

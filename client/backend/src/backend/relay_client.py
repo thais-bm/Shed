@@ -120,7 +120,12 @@ async def _establish_from_envelope(sessao: SecureSession, remetente: str, envelo
 def persist_session_counters(contato: str, sessao: SecureSession) -> None:
     """Grava os contadores anti-replay da sessão no SQLite local."""
     if state.username:
-        LocalStorage(state.username).update_session_counters(contato, sessao.send_seq, sessao.recv_seq)
+        LocalStorage(state.username).update_session_counters(
+            contato,
+            sessao.send_seq,
+            sessao.recv_seq,
+            sessao.recv_window.bitmap,
+        )
 
 
 async def send_handshake_init(contato: str, current_user: str) -> SecureSession:

@@ -1,7 +1,7 @@
 
 import pytest
 
-from replay_protection import ReplayWindow
+from backend.relay_protection import ReplayWindow
 
 
 def test_accepts_first_sequence():

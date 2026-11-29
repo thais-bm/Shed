@@ -64,7 +64,8 @@ class LocalStorage:
                     peer_ephemeral_pub_pem TEXT NOT NULL,
                     established_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                     send_seq INTEGER NOT NULL DEFAULT 0,
-                    recv_seq INTEGER NOT NULL DEFAULT 0
+                    recv_seq INTEGER NOT NULL DEFAULT 0,
+                    recv_bitmap TEXT NOT NULL DEFAULT '0'
                 )
             ''')
             # Migração: bancos criados antes da proteção anti-replay não têm os contadores
@@ -72,6 +73,15 @@ class LocalStorage:
             for col in ("send_seq", "recv_seq"):
                 if col not in existing_cols:
                     cursor.execute(f"ALTER TABLE established_sessions ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0")
+            if "recv_bitmap" not in existing_cols:
+                cursor.execute(
+                    "ALTER TABLE established_sessions ADD COLUMN recv_bitmap TEXT NOT NULL DEFAULT '0'"
+                )
+                # Sem o bitmap anterior, conservadoramente considera toda a janela atual já vista.
+                cursor.execute(
+                    "UPDATE established_sessions SET recv_bitmap = ? WHERE recv_seq > 0",
+                    (str((1 << 64) - 1),),
+                )
             conn.commit()
         SecurityAuditor.log_step("STORAGE", "Banco de dados local inicializado.", f"Arquivo: {self.db_path}")
 
@@ -268,7 +278,7 @@ class LocalStorage:
             cursor.execute(
                 """
                 SELECT contact_username, encrypted_session_key, my_ephemeral_pub_pem, peer_ephemeral_pub_pem,
-                       send_seq, recv_seq
+                       send_seq, recv_seq, recv_bitmap
                 FROM established_sessions
                 """
             )
@@ -284,6 +294,7 @@ class LocalStorage:
                     peer_pub_pem=row["peer_ephemeral_pub_pem"].encode("utf-8"),
                     send_seq=row["send_seq"],
                     recv_seq=row["recv_seq"],
+                    recv_bitmap=int(row["recv_bitmap"]),
                 )
             except Exception as exc:
                 SecurityAuditor.log_step("STORAGE", f"Falha ao restaurar sessão com '{contact}': {exc}")
@@ -295,14 +306,27 @@ class LocalStorage:
             )
         return sessions
 
-    def update_session_counters(self, contact_username: str, send_seq: int, recv_seq: int) -> None:
-        """Persiste os contadores anti-replay para que sobrevivam a reinícios do backend."""
+    def update_session_counters(
+        self,
+        contact_username: str,
+        send_seq: int,
+        recv_seq: int,
+        recv_bitmap: int | None = None,
+    ) -> None:
+        """Persiste os contadores e o bitmap anti-replay para sobreviver a reinícios."""
         contact = contact_username.strip().lower()
         with sqlite3.connect(self.db_path) as conn:
-            conn.execute(
-                "UPDATE established_sessions SET send_seq = ?, recv_seq = ? WHERE contact_username = ?",
-                (send_seq, recv_seq, contact),
-            )
+            if recv_bitmap is None:
+                conn.execute(
+                    "UPDATE established_sessions SET send_seq = ?, recv_seq = ? WHERE contact_username = ?",
+                    (send_seq, recv_seq, contact),
+                )
+            else:
+                conn.execute(
+                    "UPDATE established_sessions SET send_seq = ?, recv_seq = ?, recv_bitmap = ? "
+                    "WHERE contact_username = ?",
+                    (send_seq, recv_seq, str(recv_bitmap), contact),
+                )
             conn.commit()
 
     def delete_established_session(self, contact_username: str) -> None:
