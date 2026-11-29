@@ -1,56 +1,34 @@
-# 📋 Shed - Roadmap, Kanban & TO-DO List
+# 📋 Shed - Roadmap de Segurança e Lista de Tarefas
 
-Este arquivo consolida o estado atual do desenvolvimento do **Shed**, fornecendo uma visão ágil em formato **DONE / DOING / TO-DO** para alinhar toda a equipe sobre o que já está pronto, o que está em andamento e o que falta para finalizar o projeto.
-
----
-
-## 📊 Kanban Board: DONE / DOING / TO-DO
-
-```text
-+-----------------------------------------------+-----------------------------------------------+-----------------------------------------------+
-|                DONE (Concluído)               |              DOING (Em Andamento)             |                TO-DO (A Fazer)                |
-+-----------------------------------------------+-----------------------------------------------+-----------------------------------------------+
-| [x] Handshake ECDH + ECDSA (SECP384R1)        |                                               |                                               |
-| [x] Split-Key Password Derivation (HKDF)      |                                               |                                               |
-| [x] Cifragem Serpent-CBC + HMAC-SHA256        |                                               |                                               |
-| [x] Fixação de Identidade TOFU no SQLite      |                                               |                                               |
-| [x] Algoritmo de Safety Number (6x5 dígitos)  |                                               |                                               |
-| [x] Relé Central: Argon2 + JWT + Friends-Only |                                               |                                               |
-| [x] Fila Store-and-Forward (Mensagens Offline)|                                               |                                               |
-| [x] Refatoração modular da API Local          |                                               |                                               |
-| [x] Auditoria Visual (Client + RelayAuditor)  |                                               |                                               |
-| [x] Correção do bug em securityService.js     |                                               |                                               |
-| [x] Script start-dev.ps1 + testes pytest      |                                               |                                               |
-| [x] Serviços do Frontend React                |                                               |                                               |
-| [x] Interface principal conectada à API       |                                               |                                               |
-| [x] Componentes visuais de autenticação e chat|                                               |                                               |
-| [x] Polling de atualização em tempo real      |                                               |                                               |
-| [x] Persistência de sessões ECDH no SQLite    |                                               |                                               |
-| [x] Proteção Anti-Replay (seq + timestamp)    |                                               |                                               |
-+-----------------------------------------------+-----------------------------------------------+-----------------------------------------------+
-```
+Este arquivo registra os controles existentes e o backlog necessário para elevar a segurança do **Shed**. Os itens existentes são capacidades parciais, não uma certificação nem garantia de segurança.
 
 ---
 
-## 🟢 1. DONE (Já Concluído, Otimizado e Testado)
+## 📊 Estado do Projeto
+
+Há controles importantes implementados, mas a aplicação ainda **não deve ser considerada pronta para produção**. A presença de E2EE não substitui controles de configuração, autorização, disponibilidade, proteção de dados locais, gestão de chaves e operação segura. As tarefas abaixo permanecem abertas até terem implementação, testes e documentação de implantação.
+
+---
+
+## 🟢 1. Controles já presentes (base parcial, não conclusão de segurança)
 
 ### Criptografia & Segurança Central (`client/backend/src/backend/`)
 - [x] **Split-Key Password Derivation (`crypto.py`)**:
-  - Senha do usuário dividida via `HKDF-SHA256` em `local_storage_key` (nunca sai do dispositivo, cifra a chave privada ECDSA no SQLite) e `relay_login_secret` (enviada ao Relé para autenticação Argon2).
+  - A senha é dividida via `HKDF-SHA256` em `local_storage_key` e `relay_login_secret`; a senha mestre não é enviada ao relé. HKDF é rápido e o sal atual deriva do nome do usuário, portanto ainda falta resistência adequada a ataques offline (P0).
 - [x] **ECDHManager & IdentityKeyManager (`crypto.py`)**:
   - Chaves de identidade permanentes `ECDSA` e chaves efêmeras de sessão `ECDH` na curva NIST `SECP384R1`.
-  - Assinatura digital `ECDSA-SHA256` em todo handshake `KEY_EXCHANGE`.
+  - Há assinatura ECDSA-SHA256 no handshake quando a identidade está disponível; a exigência universal e a rejeição de handshakes sem assinatura ainda precisam ser garantidas (P1).
 - [x] **SerpentProtocol (`serpent_enc.py`)**:
   - Derivação de chaves separadas (`enc_key` e `mac_key` de 256 bits) via `HKDF-SHA256`.
   - Cifragem simétrica Serpent em modo CBC com IV aleatório de 16 bytes e autenticação `HMAC-SHA256` (*Encrypt-then-MAC*).
 - [x] **Safety Number (`session.py`)**:
-  - Cache da chave pública local em memória e geração determinística de 6 blocos de 5 dígitos para verificação fora de banda.
+  - Gera 6 blocos de 5 dígitos para comparação manual fora de banda. A implementação atual usa chaves públicas efêmeras da sessão; é necessário definir e testar uma impressão digital estável da identidade (P1).
 
 - [x] **Persistência de Sessões ECDH (`storage.py`, `local_auth.py`)**:
   - Chave de sessão cifrada com `local_storage_key` na tabela `established_sessions` e restaurada no login via `SecureSession.from_persisted_state` (sem novo handshake após reiniciar o backend).
 - [x] **Proteção contra *Replay Attack* (`session.py`)**:
   - Cada mensagem carrega, dentro do payload autenticado (HMAC), `seq` (contador crescente por direção), `ts` (timestamp) e `sid` (identificador do remetente, que barra mensagens refletidas).
-  - O receptor rejeita `seq` repetido ou menor (`ReplayError`) e timestamps no futuro; os contadores são persistidos no SQLite e sobrevivem a reinícios.
+  - O receptor usa janela deslizante de 64 sequências, rejeita duplicatas e mensagens antigas fora da janela; o estado é persistido no SQLite.
 
 ### Servidor Relé Central (`server/src/server/`)
 - [x] **Autenticação Argon2 + JWT (`auth.py`, `__init__.py`)**:
@@ -60,7 +38,7 @@ Este arquivo consolida o estado atual do desenvolvimento do **Shed**, fornecendo
   - Busca de usuários (`/users/search`), consulta de chave pública (`/users/{username}/identity-key`) e gestão completa de amigos (`request`, `accept`, `reject`, `DELETE`, `GET /friends`).
   - Bloqueio de pacotes entre não-amigos e armazenamento *Store-and-Forward* (`offline_messages`) para destinatários desconectados.
 - [x] **Auditoria Visual do Relé (`server/src/server/audit.py`)**:
-  - `RelayAuditor` exibindo no terminal do servidor todas as conexões, trocas de chaves públicas/assinaturas e o raio-X dos pacotes cifrados (`IV` + `Ciphertext` + `HMAC`), comprovando visualmente o modelo *Zero-Knowledge*.
+  - `RelayAuditor` exibe eventos de conexão, handshakes e envelopes. Os logs e endpoints de auditoria ainda precisam de revisão para remoção de dados sensíveis e controle de acesso; não são, por si só, prova de segurança *Zero-Knowledge*.
 
 ### Cliente Local & Frontend Base (`client/`)
 - [x] **Arquitetura Modular e Limpa (`client/backend/src/backend/`)**:
@@ -74,7 +52,7 @@ Este arquivo consolida o estado atual do desenvolvimento do **Shed**, fornecendo
   - Adicionados estados "Pendente" e "Já são amigos" no botão de adicionar amizade.
   - Adicionada barra de scroll estilizada para conversas com muitas mensagens.
 - [x] **Script de Inicialização (`start-dev.ps1`) e Testes Automatizados**:
-  - `24` testes automatizados passando (`3` no servidor + `21` no cliente local, incluindo teste de comunicação ponta a ponta `test_api_communication.py`).
+  - Há testes pytest para servidor e cliente local, incluindo comunicação ponta a ponta, e testes Vitest para login e experiência de confiança do frontend. A cobertura de segurança ainda precisa ser ampliada conforme o backlog abaixo.
 
 ---
 
@@ -84,9 +62,92 @@ Este arquivo consolida o estado atual do desenvolvimento do **Shed**, fornecendo
 
 ---
 
-## 🔴 3. TO-DO (Próximas Tarefas)
+## 🔴 3. TO-DO — Pilares de Segurança da Informação
+Cada item indica o pilar atendido e um teste de aceite curto, que pode virar evidência no relatório.
 
-- Nenhuma tarefa obrigatória pendente no backend. Ideias futuras (opcionais):
-  - Rotação periódica da chave de sessão (*forward secrecy* em sessões de longa duração).
-  - Janela deslizante anti-replay para tolerar entrega fora de ordem (hoje a sequência é estritamente crescente).
-  - Testes automatizados para o frontend.
+## P0: Essenciais (rápidos e muito visíveis)
+
+- [ ] **Segredo JWT sem valor padrão** (Autenticidade, Confidencialidade)
+  - Ler o segredo de variável de ambiente; recusar iniciar se ausente ou igual ao valor de desenvolvimento.
+  - Aceite: subir o servidor sem o segredo falha com erro claro.
+- [ ] **Senha com KDF forte** (Confidencialidade)
+  - Trocar HKDF por Argon2id (ou scrypt/PBKDF2 com custo alto), com sal aleatório por usuário.
+  - Aceite: dois usuários com a mesma senha geram hashes diferentes; verificação correta aceita, errada rejeita.
+- [ ] **Autenticação real na API local e nas rotas de auditoria** (Autenticidade, Confidencialidade)
+  - Validar o bearer token e vinculá-lo ao usuário; sem token, 401; token de outro usuário, 403.
+  - Aceite: teste chamando cada rota como anônimo e como outro usuário.
+- [ ] **CORS restrito** (Integridade)
+  - Permitir só a origem exata da aplicação; revisar `allow_credentials`.
+  - Aceite: requisição com `Origin` estranha não recebe cabeçalhos CORS.
+- [ ] **Sem segredos nos logs** (Confidencialidade)
+  - Não registrar senha, hash, chaves, tokens nem texto claro das mensagens; auditoria só com evento e metadado.
+  - Aceite: rodar um fluxo completo (registro, login, mensagem) e buscar nos logs por senha, chave e texto da mensagem: nada encontrado.
+- [ ] **Rate limit em login e registro** (Disponibilidade)
+  - Limitar tentativas por IP/usuário; mesma resposta de falha para conta inexistente e senha errada.
+  - Aceite: N tentativas seguidas resultam em 429; as mensagens de erro são idênticas nos dois casos.
+
+## P1: Protocolo criptográfico (núcleo do trabalho)
+
+- [ ] **Handshake ECDH autenticado com ECDSA** (Autenticidade)
+  - Chaves ECDH efêmeras assinadas pela chave de identidade; recusar handshake sem assinatura válida.
+  - Aceite: handshake sem assinatura ou com assinatura inválida é recusado; simular MITM e verificar que falha.
+- [ ] **Encrypt-then-MAC correto** (Confidencialidade, Integridade)
+  - Serpent-CBC (ou CTR) + HMAC sobre IV + cabeçalho + texto cifrado; chaves de cifra e de MAC independentes (via HKDF), uma por direção; comparação do MAC em tempo constante; IV aleatório por mensagem.
+  - Aceite: alterar um bit do texto cifrado, do IV ou do cabeçalho faz a mensagem ser rejeitada antes de decifrar.
+- [ ] **Proteção contra replay** (Integridade)
+  - Contador ou ID de mensagem dentro do conteúdo autenticado; rejeitar repetidos e fora de ordem conforme a política escolhida.
+  - Aceite: reenviar uma mensagem capturada é rejeitado.
+- [ ] **Safety Number estável** (Autenticidade)
+  - Derivado das chaves de identidade permanentes, não das efêmeras; alerta de TOFU quando a identidade muda, sem aceitar a troca automaticamente.
+  - Aceite: o número se mantém entre sessões legítimas e muda se a identidade do contato mudar.
+- [ ] **Forward secrecy por sessão** (Confidencialidade)
+  - Descartar as chaves efêmeras do ECDH após derivar a chave de sessão; não persistir a chave de sessão.
+  - Aceite: após encerrar a sessão, não existe chave em disco capaz de decifrar o tráfego antigo.
+- [ ] **Não repúdio: decidir e declarar** (Não repúdio)
+  - Opção A: assinar cada mensagem com ECDSA. Opção B: declarar fora do escopo, explicando que HMAC com chave compartilhada autentica o canal mas não prova autoria.
+  - Aceite: a decisão está escrita no relatório; se for A, uma mensagem com assinatura inválida é rejeitada.
+
+## P1: Disponibilidade
+
+- [ ] **Limites de tamanho e formato** (Disponibilidade)
+  - Tamanho máximo de mensagem HTTP, frame WebSocket, envelope e username; rejeitar entrada inválida antes de qualquer processamento caro.
+  - Aceite: payload acima do limite é recusado sem derrubar o servidor.
+- [ ] **Fila offline limitada** (Disponibilidade, Integridade)
+  - TTL, limite por usuário, descarte definido; só apagar a mensagem após confirmação de entrega (ACK).
+  - Aceite: fila cheia recusa ou descarta conforme a política; mensagem expirada some; sem ACK, a mensagem permanece.
+- [ ] **Transporte e execução seguros** (Confidencialidade, Disponibilidade)
+  - TLS/WSS no relé; JWT fora da query string do WebSocket; sem `--reload` nem documentação pública fora de desenvolvimento; API local só em loopback.
+  - Aceite: conexão sem TLS é recusada em modo de produção; WebSocket autentica por cabeçalho ou primeira mensagem.
+
+## P2: Só se sobrar tempo
+
+- [ ] Cifrar o histórico local e o SQLite em repouso.
+- [ ] Revogação e expiração de tokens (`jti`, logout invalida).
+- [ ] Constraints e transações atômicas no SQLite.
+- [ ] Testes de propriedade ou fuzz no parser de envelopes.
+
+## Testes mínimos (um por pilar)
+
+| Pilar | Teste |
+|---|---|
+| Confidencialidade | Logs sem segredos; tráfego do relé ilegível sem a chave |
+| Integridade | Bit alterado rejeitado; replay rejeitado |
+| Autenticidade | Handshake sem assinatura recusado; rota sem token retorna 401 |
+| Disponibilidade | Payload gigante recusado; rate limit retorna 429 |
+| Não repúdio | Decisão documentada (ou assinatura inválida rejeitada) |
+
+## Para o relatório: fora do escopo e limitações
+
+**Trabalhos futuros** (não implementar):
+- resposta a incidentes e canal de reporte de vulnerabilidades
+- SBOM, análise de dependências e CI completo
+- políticas de privacidade, exportação e exclusão de conta
+- backups cifrados com testes de restauração
+- MFA/passkeys e recuperação de conta
+- ratchet completo (forward secrecy por mensagem)
+
+**Limitações a declarar explicitamente:**
+- O protocolo é customizado e não passou por auditoria criptográfica independente.
+- Serpent-CBC/CTR + HMAC foi escolha do trabalho; em produção seria preferível um AEAD padrão.
+- Forward secrecy é por sessão, não por mensagem.
+- O relé ainda enxerga metadados (grafo social, horários, IPs).

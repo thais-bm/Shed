@@ -86,9 +86,9 @@ flowchart LR
   - Corrigido o arquivo [`client/frontend/src/services/securityService.js`](client/frontend/src/services/securityService.js) para exportar corretamente `buscarSafetyNumber(contato)`.
 - **Persistência de Sessões e Proteção contra *Replay Attack*** ([`session.py`](client/backend/src/backend/session.py), [`storage.py`](client/backend/src/backend/storage.py)):
   - Sessões ECDH são salvas cifradas no SQLite local e restauradas no login (sem novo handshake).
-  - Cada mensagem leva `seq` + `ts` + `sid` dentro do payload autenticado; pacotes repetidos, fora de ordem, refletidos ou com timestamp futuro são descartados (`ReplayError`). Os contadores são persistidos.
-- **Suíte de Testes Automatizados (24 testes passando)**:
-  - `3` testes de integração no Servidor Relé + `21` testes no Cliente Local (incluindo [`test_replay_protection.py`](client/backend/tests/test_replay_protection.py)) (incluindo [`test_api_communication.py`](client/backend/tests/test_api_communication.py) que testa todo o fluxo ponta a ponta entre Relé, Alice e Bob).
+  - Cada mensagem leva `seq` + `ts` + `sid` dentro do payload autenticado; duplicatas e sequências antigas fora da janela deslizante de 64 posições são rejeitadas. Mensagens fora de ordem dentro da janela são aceitas, e o estado anti-replay é persistido.
+- **Suítes de testes automatizados**:
+  - Há testes de integração no Servidor Relé, no Cliente Local e no Frontend. A cobertura de segurança continua em expansão; veja as lacunas registradas no [roadmap](TODO.md).
 
 ---
 
@@ -149,17 +149,22 @@ Interfaces Swagger UI interativas:
    - Na aba de **Alice (`:8002`)**: Envie mensagens em `POST /chat/send/bob` (o terminal do Relé mostrará o pacote sendo salvo na fila `OFFLINE`).
    - Na aba de **Bob (`:8001`)**: Faça login novamente em `POST /auth/login` e consulte `GET /chat/history/alice` — todas as mensagens enviadas enquanto Bob estava offline terão sido entregues e decifradas!
 
-### Executando os Testes Automatizados (`pytest`)
+### Executando os Testes Automatizados
 ```powershell
-# Testes do Servidor Relé (3 testes: Registro/Login, Amizades e Fila Offline WebSocket)
+# Testes do Servidor Relé
 cd server
 uv run pytest -v
 
-# Testes do Cliente Local (21 testes: ECDH, ECDSA, Split-Key, TOFU, Serpent, HMAC, Anti-Replay, MitM e Fluxo Completo da API)
+# Testes do Cliente Local
 cd ../client/backend
 uv run pytest -v
 
+# Testes do Frontend
+cd ../frontend
+npm test
+
 # Para ver o log visual completo (Cliente + Relé) da comunicação ponta a ponta no terminal:
+cd ../backend
 uv run pytest -s tests/test_api_communication.py
 ```
 
@@ -169,4 +174,4 @@ uv run pytest -s tests/test_api_communication.py
 - [Como o Shed Funciona por Dentro (Guia Criptográfico Detalhado)](docs/COMO_FUNCIONA.md)
 - [Roteiro de Gravação do Vídeo](ROTEIRO_VIDEO.md)
 - [Arquitetura de Autenticação, Descoberta e Gestão de Amigos](docs/AUTHENTICATION_AND_DISCOVERY.md)
-- [Quadro Kanban (DONE / DOING / TO-DO) e Lista de Tarefas](TODO.md)
+- [Quadro Kanban (DONE / DOING / TO-DO) detalhado](TODO.md)
