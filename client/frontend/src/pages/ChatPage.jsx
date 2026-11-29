@@ -28,25 +28,29 @@ export default function ChatPage() {
   const [activeContact, setActiveContact] = useState("");
   const [messages, setMessages] = useState([]);
   const [searchResults, setSearchResults] = useState([]);
-  const [notice, setNotice] = useState("");
+  const [notice, setNotice] = useState({ message: "", severity: "info" });
   const [safety, setSafety] = useState({ open: false, value: "" });
+  const showNotice = useCallback(
+    (message, severity = "info") => setNotice({ message, severity }),
+    [],
+  );
 
   const loadFriends = useCallback(async () => {
     try {
       setData(await buscarAmigos());
     } catch (error) {
-      setNotice(error.message);
+      showNotice(error.message, "error");
     }
-  }, []);
+  }, [showNotice]);
 
   const loadMessages = useCallback(async () => {
     if (!activeContact) return;
     try {
       setMessages(await buscarHistorico(activeContact));
     } catch (error) {
-      setNotice(error.message);
+      showNotice(error.message, "error");
     }
-  }, [activeContact]);
+  }, [activeContact, showNotice]);
 
   useEffect(() => {
     if (!username) {
@@ -73,7 +77,7 @@ export default function ChatPage() {
     try {
       await iniciarChat(contact);
     } catch (error) {
-      setNotice(error.message);
+      showNotice(error.message, "error");
     }
   };
 
@@ -82,7 +86,7 @@ export default function ChatPage() {
       await enviarMensagem(activeContact, text);
       await loadMessages();
     } catch (error) {
-      setNotice(error.message);
+      showNotice(error.message, "error");
     }
   };
 
@@ -93,7 +97,7 @@ export default function ChatPage() {
       setSafety({ open: true, value });
     } catch (error) {
       setSafety({ open: false, value: "" });
-      setNotice(error.message);
+      showNotice(error.message, "error");
     }
   };
 
@@ -101,9 +105,9 @@ export default function ChatPage() {
     try {
       await action(contact);
       await loadFriends();
-      setNotice("Lista de contatos atualizada.");
+      showNotice("Lista de contatos atualizada.");
     } catch (error) {
-      setNotice(error.message);
+      showNotice(error.message, "error");
     }
   };
 
@@ -111,7 +115,7 @@ export default function ChatPage() {
     try {
       await sair();
     } catch (error) {
-      setNotice(error.message);
+      showNotice(error.message, "error");
       return;
     }
     sessionStorage.removeItem("shed.username");
@@ -132,7 +136,7 @@ export default function ChatPage() {
           try {
             setSearchResults(await buscarUsuarios(query));
           } catch (error) {
-            setNotice(error.message);
+            showNotice(error.message, "error");
           }
         }}
         onAdd={(contact) => runFriendAction(solicitarAmizade, contact)}
@@ -148,16 +152,22 @@ export default function ChatPage() {
       />
       <SafetyNumberDialog
         open={safety.open}
+        owner={username}
         contact={activeContact}
         safetyNumber={safety.value}
         onClose={() => setSafety({ ...safety, open: false })}
       />
       <Snackbar
-        open={Boolean(notice)}
+        open={Boolean(notice.message)}
         autoHideDuration={5000}
-        onClose={() => setNotice("")}
+        onClose={() => setNotice({ message: "", severity: "info" })}
       >
-        <Alert severity="info" onClose={() => setNotice("")}>{notice}</Alert>
+        <Alert
+          severity={notice.severity}
+          onClose={() => setNotice({ message: "", severity: "info" })}
+        >
+          {notice.message}
+        </Alert>
       </Snackbar>
     </Box>
   );

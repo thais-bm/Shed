@@ -50,13 +50,16 @@ export default function ChatWindow({
           <Avatar>{contact.slice(0, 2).toUpperCase()}</Avatar>
           <Box>
             <Typography fontWeight={700}>{contact}</Typography>
-            <Typography variant="caption" color="success.main">
-              Conversa protegida
+            <Typography variant="caption" color="text.secondary">
+              Mensagens cifradas ponta a ponta
             </Typography>
           </Box>
         </Stack>
-        <Tooltip title="Ver Safety Number">
-          <IconButton onClick={onSafetyNumber}>
+        <Tooltip title="Compare o Safety Number para verificar a identidade">
+          <IconButton
+            onClick={onSafetyNumber}
+            aria-label="Ver Safety Number"
+          >
             <VerifiedUserRoundedIcon />
           </IconButton>
         </Tooltip>

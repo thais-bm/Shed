@@ -64,6 +64,7 @@ Ao adicionar CRUD de usuários no servidor central, quatro riscos principais dev
 * **Solução**: 
   1. Cada conta cadastra uma **Chave de Identidade Pública** permanente no registro.
   2. O **Safety Number** (já implementado em `SecureSession.get_safety_number()`) permite que Alice e Bob verifiquem por canal externo (voz/QR Code) se estão utilizando as chaves legítimas. Se o relé adulterar as chaves, os números obrigatoriamente divergem.
+  3. No primeiro contato, o usuário deve comparar manualmente o Safety Number por esse canal independente antes de compartilhar informações sensíveis. O frontend salva localmente a confirmação e alerta se um número já confirmado mudar; uma mudança exige nova comparação, não confirmação automática.
 
 ### Risco 3: Vazamento do Grafo Social (Metadados)
 * **Ameaça**: O servidor conhece quem é amigo de quem e os horários das trocas de mensagens.
