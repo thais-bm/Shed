@@ -112,6 +112,11 @@ Na raiz do projeto, execute no PowerShell:
 .\start-dev.ps1
 ```
 
+O script cria um segredo JWT temporário e aleatório para o relé se
+`SHED_JWT_SECRET` não estiver configurado. Tokens deixam de valer ao reiniciar
+o ambiente de desenvolvimento; em produção, configure um segredo persistente
+por um gerenciador de segredos.
+
 O script também inicia duas interfaces React independentes para permitir testar
 uma conversa entre dois usuários na mesma máquina:
 

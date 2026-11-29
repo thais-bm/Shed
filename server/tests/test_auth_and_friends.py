@@ -4,18 +4,35 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from server import app, get_db
+from server.auth import INSECURE_DEVELOPMENT_SECRET
 from server.database import RelayDatabase
 
 
 @pytest.fixture()
-def client(tmp_path):
+def client(tmp_path, monkeypatch):
     test_db_path = tmp_path / "test_relay.db"
     test_db = RelayDatabase(db_path=test_db_path)
+    monkeypatch.setenv("SHED_JWT_SECRET", "test-only-jwt-secret-" + "x" * 32)
 
     app.dependency_overrides[get_db] = lambda: test_db
     with TestClient(app) as test_client:
         yield test_client
     app.dependency_overrides.clear()
+
+
+@pytest.mark.parametrize(
+    "secret",
+    [None, INSECURE_DEVELOPMENT_SECRET, "short-secret"],
+)
+def test_server_startup_requires_a_secure_jwt_secret(monkeypatch, secret):
+    if secret is None:
+        monkeypatch.delenv("SHED_JWT_SECRET", raising=False)
+    else:
+        monkeypatch.setenv("SHED_JWT_SECRET", secret)
+
+    with pytest.raises(RuntimeError, match="SHED_JWT_SECRET"):
+        with TestClient(app):
+            pass
 
 
 def test_register_and_login_flow(client: TestClient):

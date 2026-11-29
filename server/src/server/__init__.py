@@ -1,11 +1,19 @@
 import json
+from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordRequestForm
 
 from .audit import RelayAuditor
-from .auth import create_access_token, get_current_user, hash_password, verify_access_token, verify_password
+from .auth import (
+    create_access_token,
+    get_current_user,
+    hash_password,
+    validate_jwt_secret,
+    verify_access_token,
+    verify_password,
+)
 from .database import RelayDatabase
 from .schemas import (
     FriendsListResponse,
@@ -15,7 +23,13 @@ from .schemas import (
     UserPublic,
 )
 
-app = FastAPI(title="Shed Relay Server")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    validate_jwt_secret()
+    yield
+
+
+app = FastAPI(title="Shed Relay Server", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,

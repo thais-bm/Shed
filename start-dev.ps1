@@ -50,7 +50,28 @@ Write-Host "`nIniciando servicos..." -ForegroundColor Cyan
 
 # 3. Inicialização dos Processos
 Write-Host "Iniciando Servidor Rele na porta 8000..." -ForegroundColor Cyan
-Start-Process powershell -ArgumentList "-NoExit", "-Command", "cd '$root\server'; uv run uvicorn server:app --reload --host 127.0.0.1 --port 8000"
+$previousJwtSecret = $env:SHED_JWT_SECRET
+if ([string]::IsNullOrWhiteSpace($previousJwtSecret) -or
+    $previousJwtSecret -eq "shed-dev-secret-key-change-in-production-32bytes!") {
+    Write-Host "Gerando segredo JWT temporario para o servidor de desenvolvimento..." -ForegroundColor Gray
+    $jwtSecretBytes = New-Object byte[] 32
+    $jwtSecretGenerator = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $jwtSecretGenerator.GetBytes($jwtSecretBytes)
+        $env:SHED_JWT_SECRET = [Convert]::ToBase64String($jwtSecretBytes)
+    } finally {
+        $jwtSecretGenerator.Dispose()
+    }
+}
+try {
+    Start-Process powershell -ArgumentList "-NoExit", "-Command", "cd '$root\server'; uv run uvicorn server:app --reload --host 127.0.0.1 --port 8000"
+} finally {
+    if ($null -eq $previousJwtSecret) {
+        Remove-Item Env:SHED_JWT_SECRET -ErrorAction SilentlyContinue
+    } else {
+        $env:SHED_JWT_SECRET = $previousJwtSecret
+    }
+}
 
 Start-Sleep -Seconds 2
 
