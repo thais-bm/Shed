@@ -5,11 +5,13 @@ Demonstra como as rotas HTTP da API Local (`routes.py`) conversam com o Relé
 e trocam envelopes WebSocket assinados (ECDSA) e cifrados (Serpent-CBC + HMAC).
 """
 
+import asyncio
 import json
 from fastapi.testclient import TestClient
 
 from backend.api import app
 from backend.audit import SecurityAuditor
+from backend import relay_client
 from backend.crypto import IdentityKeyManager, PasswordKeyDeriver
 from backend.session import SecureSession
 from backend.state import state
@@ -178,3 +180,48 @@ def test_fluxo_completo_de_comunicacao_da_api(tmp_path, monkeypatch):
     assert historico[1]["content"] == resposta_bob
 
     SecurityAuditor.log_step("TESTE", "=== TESTE DE COMUNICAÇÃO DA API CONCLUÍDO COM SUCESSO! ===")
+
+
+def test_novo_handshake_substitui_sessao_ativa(tmp_path, monkeypatch):
+    class FakeWebSocket:
+        def __init__(self):
+            self.sent_envelopes = []
+
+        async def send(self, raw_json):
+            self.sent_envelopes.append(json.loads(raw_json))
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(state, "username", "bob")
+    monkeypatch.setattr(state, "identity_private_key", None)
+    monkeypatch.setattr(state, "active_sessions", {})
+    monkeypatch.setattr(state, "pending_handshake_messages", {})
+    monkeypatch.setattr(state, "pending_incoming_ciphertexts", {})
+
+    async def no_peer_identity(_):
+        return None
+
+    monkeypatch.setattr(relay_client, "fetch_and_pin_peer_identity_key", no_peer_identity)
+
+    old_bob_session, old_alice_session = SecureSession(), SecureSession()
+    old_bob_session.establish_session(old_alice_session.get_public_key())
+    old_alice_session.establish_session(old_bob_session.get_public_key())
+    state.active_sessions["alice"] = old_bob_session
+
+    new_alice_session = SecureSession()
+    envelope = {"public_key": new_alice_session.get_public_key().decode("utf-8")}
+    websocket = FakeWebSocket()
+
+    try:
+        asyncio.run(relay_client._handle_key_exchange_init(websocket, "alice", envelope))
+
+        new_bob_session = state.active_sessions["alice"]
+        new_alice_session.establish_session(
+            websocket.sent_envelopes[0]["public_key"].encode("utf-8")
+        )
+        assert old_bob_session.session_key is None
+        assert new_bob_session.is_established
+        assert new_bob_session.decrypt(new_alice_session.encrypt("nova sessão")) == "nova sessão"
+    finally:
+        state.clear_sessions()
+        new_alice_session.close()
+        old_alice_session.close()

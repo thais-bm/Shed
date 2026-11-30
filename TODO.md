@@ -24,11 +24,11 @@ Há controles importantes implementados, mas a aplicação ainda **não deve ser
 - [x] **Safety Number (`session.py`)**:
   - Gera 6 blocos de 5 dígitos para comparação manual fora de banda. A implementação atual usa chaves públicas efêmeras da sessão; é necessário definir e testar uma impressão digital estável da identidade (P1).
 
-- [x] **Persistência de Sessões ECDH (`storage.py`, `local_auth.py`)**:
-  - Chave de sessão cifrada com `local_storage_key` na tabela `established_sessions` e restaurada no login via `SecureSession.from_persisted_state` (sem novo handshake após reiniciar o backend).
+- [x] **Forward secrecy por sessão (`session.py`, `storage.py`, `local_auth.py`)**:
+  - A chave privada efêmera ECDH é descartada após a derivação; a chave de sessão fica apenas em memória e registros legados de sessão são removidos do SQLite.
 - [x] **Proteção contra *Replay Attack* (`session.py`)**:
   - Cada mensagem carrega, dentro do payload autenticado (HMAC), `seq` (contador crescente por direção), `ts` (timestamp) e `sid` (identificador do remetente, que barra mensagens refletidas).
-  - O receptor usa janela deslizante de 64 sequências, rejeita duplicatas e mensagens antigas fora da janela; o estado é persistido no SQLite.
+  - O receptor usa janela deslizante de 64 sequências, rejeita duplicatas e mensagens antigas fora da janela; o estado anti-replay é mantido em memória e reiniciado com uma nova sessão.
 
 ### Servidor Relé Central (`server/src/server/`)
 - [x] **Autenticação Argon2 + JWT (`auth.py`, `__init__.py`)**:
@@ -94,13 +94,13 @@ Cada item indica o pilar atendido e um teste de aceite curto, que pode virar evi
 - [ ] **Encrypt-then-MAC correto** (Confidencialidade, Integridade)
   - Serpent-CBC (ou CTR) + HMAC sobre IV + cabeçalho + texto cifrado; chaves de cifra e de MAC independentes (via HKDF), uma por direção; comparação do MAC em tempo constante; IV aleatório por mensagem.
   - Aceite: alterar um bit do texto cifrado, do IV ou do cabeçalho faz a mensagem ser rejeitada antes de decifrar.
-- [ ] **Proteção contra replay** (Integridade)
+- [x] **Proteção contra replay** (Integridade)
   - Contador ou ID de mensagem dentro do conteúdo autenticado; rejeitar repetidos e fora de ordem conforme a política escolhida.
   - Aceite: reenviar uma mensagem capturada é rejeitado.
 - [ ] **Safety Number estável** (Autenticidade)
   - Derivado das chaves de identidade permanentes, não das efêmeras; alerta de TOFU quando a identidade muda, sem aceitar a troca automaticamente.
   - Aceite: o número se mantém entre sessões legítimas e muda se a identidade do contato mudar.
-- [ ] **Forward secrecy por sessão** (Confidencialidade)
+- [x] **Forward secrecy por sessão** (Confidencialidade)
   - Descartar as chaves efêmeras do ECDH após derivar a chave de sessão; não persistir a chave de sessão.
   - Aceite: após encerrar a sessão, não existe chave em disco capaz de decifrar o tráfego antigo.
 - [ ] **Não repúdio: decidir e declarar** (Não repúdio)

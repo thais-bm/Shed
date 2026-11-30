@@ -80,13 +80,14 @@ flowchart LR
   - [`routes.py`](client/backend/src/backend/routes.py): Rotas organizadas por domínio (`Autenticação`, `Amigos & Descoberta`, `Chat E2EE`), incluindo proxy completo de amizades (`request`, `accept`, `reject`, `DELETE`, `list`).
   - [`local_auth.py`](client/backend/src/backend/local_auth.py): Registro/login Split-Key, `OAuth2PasswordBearer` e modo offline (`POST /auth/logout`).
   - [`relay_client.py`](client/backend/src/backend/relay_client.py): Cliente WebSocket resiliente com tabela de despacho (`_ENVELOPE_HANDLERS`), helper HTTP centralizado (`relay_request`), validação TOFU e fila de mensagens aguardando handshake.
-  - [`state.py`](client/backend/src/backend/state.py) & [`storage.py`](client/backend/src/backend/storage.py): Estado da sessão e persistência SQLite local com inicialização em cache (`data/<usuario>_history.db`).
+  - [`state.py`](client/backend/src/backend/state.py) & [`storage.py`](client/backend/src/backend/storage.py): Estado das sessões em memória e persistência SQLite local de identidade, confiança TOFU e histórico (`data/<usuario>_history.db`).
   - [`audit.py`](client/backend/src/backend/audit.py): `SecurityAuditor` colorido por módulo (`[AUTH]`, `[ECDH]`, `[ECDSA]`, `[SERPENT]`, `[STORAGE]`, `[API]`) para demonstração passo a passo no terminal do cliente.
 - **Correção na Camada de Serviços do Frontend**:
   - Corrigido o arquivo [`client/frontend/src/services/securityService.js`](client/frontend/src/services/securityService.js) para exportar corretamente `buscarSafetyNumber(contato)`.
-- **Persistência de Sessões e Proteção contra *Replay Attack*** ([`session.py`](client/backend/src/backend/session.py), [`storage.py`](client/backend/src/backend/storage.py)):
-  - Sessões ECDH são salvas cifradas no SQLite local e restauradas no login (sem novo handshake).
-  - Cada mensagem leva `seq` + `ts` + `sid` dentro do payload autenticado; duplicatas e sequências antigas fora da janela deslizante de 64 posições são rejeitadas. Mensagens fora de ordem dentro da janela são aceitas, e o estado anti-replay é persistido.
+- **Forward secrecy por sessão e proteção contra *Replay Attack*** ([`session.py`](client/backend/src/backend/session.py), [`storage.py`](client/backend/src/backend/storage.py)):
+  - A chave privada efêmera ECDH é descartada após a derivação; a chave de sessão e os contadores anti-replay ficam apenas em memória. Ao reiniciar ou sair, é necessário um novo handshake.
+  - Chaves de sessão legadas persistidas no SQLite são removidas na inicialização. Mensagens cifradas pendentes de uma sessão encerrada não podem ser recuperadas com uma sessão nova.
+  - Cada mensagem leva `seq` + `ts` + `sid` dentro do payload autenticado; duplicatas e sequências antigas fora da janela deslizante de 64 posições são rejeitadas. Mensagens fora de ordem dentro da janela são aceitas.
 - **Suítes de testes automatizados**:
   - Há testes de integração no Servidor Relé, no Cliente Local e no Frontend. A cobertura de segurança continua em expansão; veja as lacunas registradas no [roadmap](TODO.md).
 

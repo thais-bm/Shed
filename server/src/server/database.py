@@ -61,7 +61,6 @@ class RelayDatabase:
                     requester_username TEXT NOT NULL,
                     addressee_username TEXT NOT NULL,
                     status TEXT CHECK(status IN ('PENDING', 'ACCEPTED')) NOT NULL DEFAULT 'PENDING',
-                    handshake_completed INTEGER NOT NULL DEFAULT 0,
                     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                     UNIQUE(requester_username, addressee_username),
@@ -70,14 +69,6 @@ class RelayDatabase:
                 )
                 """
             )
-
-            # Migração segura: adiciona a coluna caso o banco relay.db já exista de execuções anteriores
-            cursor.execute("PRAGMA table_info(friendships)")
-            existing_columns = [row["name"] for row in cursor.fetchall()]
-            if "handshake_completed" not in existing_columns:
-                cursor.execute(
-                    "ALTER TABLE friendships ADD COLUMN handshake_completed INTEGER NOT NULL DEFAULT 0"
-                )
 
             # Fila de envelopes E2EE para destinatários desconectados (Store-and-Forward)
             cursor.execute(
@@ -325,47 +316,6 @@ class RelayDatabase:
                 (user_a, user_b, user_b, user_a),
             )
             return cursor.fetchone() is not None
-
-    # -------------------------------------------------------------------------
-    # Utilitarios para Handshake
-    # -------------------------------------------------------------------------
-    def is_handshake_completed(self, user_a: str, user_b: str) -> bool:
-        """Verifica se o handshake E2EE já foi concluído entre esta dupla de amigos."""
-        user_a = user_a.strip().lower()
-        user_b = user_b.strip().lower()
-        with self._connect() as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                """
-                SELECT handshake_completed
-                FROM friendships
-                WHERE ((requester_username = ? AND addressee_username = ?)
-                    OR (requester_username = ? AND addressee_username = ?))
-                  AND status = 'ACCEPTED'
-                LIMIT 1
-                """,
-                (user_a, user_b, user_b, user_a),
-            )
-            row = cursor.fetchone()
-            return bool(row and row["handshake_completed"])
-
-    def mark_handshake_completed(self, user_a: str, user_b: str) -> None:
-        """Marca permanentemente que o handshake entre os dois amigos foi concluído."""
-        user_a = user_a.strip().lower()
-        user_b = user_b.strip().lower()
-        with self._connect() as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                """
-                UPDATE friendships
-                SET handshake_completed = 1, updated_at = CURRENT_TIMESTAMP
-                WHERE ((requester_username = ? AND addressee_username = ?)
-                    OR (requester_username = ? AND addressee_username = ?))
-                  AND status = 'ACCEPTED'
-                """,
-                (user_a, user_b, user_b, user_a),
-            )
-            conn.commit()
 
     # -------------------------------------------------------------------------
     # Fila de Mensagens Offline (Store-and-Forward)

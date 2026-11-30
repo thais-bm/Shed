@@ -244,3 +244,31 @@ def test_websocket_auth_and_offline_queue(client: TestClient, monkeypatch, tmp_p
     with client.websocket_connect(f"/ws/bob?token={bob_token}") as ws_bob:
         received = json.loads(ws_bob.receive_text())
         assert received == envelope
+
+    # 6. Um novo handshake deve ser aceito após o anterior, para permitir novas sessões ECDH
+    with (
+        client.websocket_connect(f"/ws/alice?token={alice_token}") as ws_alice,
+        client.websocket_connect(f"/ws/bob?token={bob_token}") as ws_bob,
+    ):
+        init = {
+            "type": "KEY_EXCHANGE_INIT",
+            "from": "alice",
+            "to": "bob",
+            "public_key": "chave-efemera-1",
+        }
+        ws_alice.send_text(json.dumps(init))
+        assert json.loads(ws_bob.receive_text()) == init
+
+        reply = {
+            "type": "KEY_EXCHANGE_REPLY",
+            "from": "bob",
+            "to": "alice",
+            "public_key": "chave-efemera-bob",
+        }
+        ws_bob.send_text(json.dumps(reply))
+        assert json.loads(ws_alice.receive_text()) == reply
+
+        new_init = {**init, "public_key": "chave-efemera-2"}
+        ws_alice.send_text(json.dumps(new_init))
+        ws_alice.send_text(json.dumps({**envelope, "payload": "marker"}))
+        assert json.loads(ws_bob.receive_text()) == new_init

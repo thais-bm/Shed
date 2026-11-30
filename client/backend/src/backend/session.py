@@ -32,7 +32,7 @@ class SecureSession:
     """
 
     def __init__(self):
-        self.ecdh = ECDHManager()
+        self.ecdh: ECDHManager | None = ECDHManager()
         self.identity_manager = IdentityKeyManager()
         self.private_key, self.public_key = self.ecdh.generate_key_pair()
         self.key_rotations = None
@@ -44,49 +44,6 @@ class SecureSession:
         self.send_seq = 0  # Último número de sequência enviado
         self.recv_seq = 0  # Último número de sequência aceito do par
         self.recv_window = ReplayWindow(REPLAY_WINDOW_SIZE)
-
-    @classmethod
-    def from_persisted_state(
-        cls,
-        session_key: bytes,
-        my_pub_pem: bytes,
-        peer_pub_pem: bytes,
-        send_seq: int = 0,
-        recv_seq: int = 0,
-        recv_bitmap: int | None = None,
-    ) -> "SecureSession":
-        """Restaura uma sessão já estabelecida a partir do cofre SQLite local sem refazer ECDH."""
-        instance = cls.__new__(cls)
-        instance.ecdh = None
-        instance.identity_manager = IdentityKeyManager()
-        instance.private_key = None
-        instance.public_key = None
-        instance._public_key_pem = my_pub_pem
-        instance.peer_public_key_pem = peer_pub_pem
-        instance.session_key = session_key
-        instance.serpent = SerpentProtocol(session_key)
-        instance.key_rotations = KeyRotations(
-            session_key=session_key,
-            key_rotation_interval=3600,
-        )
-        instance.send_seq = send_seq
-        instance.recv_seq = recv_seq
-        if recv_seq == 0:
-            instance.recv_window = ReplayWindow(REPLAY_WINDOW_SIZE)
-        else:
-            # Estados antigos só guardavam o maior contador; bloquear a janela ativa
-            # evita reaceitar sequências que não podem ser identificadas após a migração.
-            bitmap = (
-                (1 << REPLAY_WINDOW_SIZE) - 1
-                if recv_bitmap is None
-                else recv_bitmap
-            )
-            instance.recv_window = ReplayWindow(
-                REPLAY_WINDOW_SIZE,
-                highest=recv_seq,
-                bitmap=bitmap,
-            )
-        return instance
 
     @property
     def is_established(self) -> bool:
@@ -123,8 +80,12 @@ class SecureSession:
 
         # 2. Guarda a chave pública recebida do par e deriva a chave simétrica
         self.peer_public_key_pem = peer_public_key_pem
+        if self.ecdh is None or self.private_key is None:
+            raise RuntimeError("As chaves efêmeras ECDH desta sessão já foram descartadas.")
         peer_public_key = self.ecdh.load_public_key(peer_public_key_pem)
         self.session_key = self.ecdh.derive_sym_key(self.private_key, peer_public_key)
+        self.private_key = None
+        self.ecdh = None
         self.key_rotations = KeyRotations(
             session_key=self.session_key,
             key_rotation_interval=3600,
@@ -132,6 +93,18 @@ class SecureSession:
         self.serpent = SerpentProtocol(self.session_key)
         self.send_seq = 0
         self.recv_seq = 0
+
+    def close(self) -> None:
+        """Descarta referências às chaves e aos protocolos criptográficos desta sessão."""
+        self.private_key = None
+        self.session_key = None
+        if self.serpent is not None:
+            self.serpent.clear()
+        if self.key_rotations is not None:
+            self.key_rotations.clear()
+        self.serpent = None
+        self.key_rotations = None
+        self.ecdh = None
 
     def get_safety_number(self) -> str:
         if not self.is_established or self.peer_public_key_pem is None:

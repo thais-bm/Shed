@@ -42,5 +42,12 @@ class ClientState:
         self.relay_websocket = None
         self.relay_listener_task: asyncio.Task | None = None
 
+    def clear_sessions(self) -> None:
+        for session in self.active_sessions.values():
+            session.close()
+        self.active_sessions.clear()
+        self.pending_handshake_messages.clear()
+        self.pending_incoming_ciphertexts.clear()
+
 
 state = ClientState()

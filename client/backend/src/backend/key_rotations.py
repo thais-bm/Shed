@@ -53,3 +53,9 @@ class KeyRotations:
         self.get_protocol(epoch)
 
         return epoch
+
+    def clear(self) -> None:
+        for protocol in self.protocols.values():
+            protocol.clear()
+        self.protocols.clear()
+        self.session_key = b""

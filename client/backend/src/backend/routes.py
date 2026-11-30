@@ -11,7 +11,7 @@ from .local_auth import (
     register_local_account,
     require_authenticated_user,
 )
-from .relay_client import persist_session_counters, relay_request, send_handshake_init
+from .relay_client import relay_request, send_handshake_init
 from .state import AuthCredentialsPayload, MessagePayload, state
 from .storage import LocalStorage
 
@@ -80,10 +80,11 @@ async def recusar_solicitacao_amizade(contato: str, headers: dict[str, str] = De
 async def remover_amigo(contato: str, headers: dict[str, str] = Depends(get_relay_auth_headers)):
     contato_limpo = contato.strip().lower()
     res = await relay_request("DELETE", f"/friends/{contato_limpo}", headers=headers)
-    # Remove também a sessão E2EE salva para que, se voltarem a ser amigos no futuro, possam fazer novo handshake
-    state.active_sessions.pop(contato_limpo, None)
-    if state.username:
-        LocalStorage(state.username).delete_established_session(contato_limpo)
+    sessao = state.active_sessions.pop(contato_limpo, None)
+    if sessao:
+        sessao.close()
+    state.pending_handshake_messages.pop(contato_limpo, None)
+    state.pending_incoming_ciphertexts.pop(contato_limpo, None)
     return res
 
 
@@ -151,7 +152,6 @@ async def enviar_mensagem(
         "to": contato,
         "payload": sessao.encrypt(payload.text).hex(),
     }
-    persist_session_counters(contato, sessao)
     await state.relay_websocket.send(json.dumps(mensagem))
 
     LocalStorage(current_user).save_message(contact_username=contato, is_sender=True, content=payload.text)

@@ -23,7 +23,7 @@ Guia para **entender e explicar** todo o processo criptográfico do Shed: da sen
    - [Etapa E – Envio de uma mensagem](#etapa-e--envio-de-uma-mensagem)
    - [Etapa F – Recebimento](#etapa-f--recebimento-de-uma-mensagem)
    - [Etapa G – Mensagem offline](#etapa-g--mensagem-offline-store-and-forward)
-   - [Etapa H – Reiniciar e continuar](#etapa-h--reiniciar-o-backend-e-continuar)
+   - [Etapa H – Encerrar e reiniciar a sessão](#etapa-h--encerrar-e-reiniciar-a-sessao)
 4. [Anatomia do pacote que passa pelo relé](#4-anatomia-do-pacote-que-passa-pelo-relé)
 5. [Quem consegue ver o quê](#5-quem-consegue-ver-o-quê)
 6. [Ataques e defesas](#6-ataques-e-defesas)
@@ -50,7 +50,7 @@ flowchart LR
     A2 <-->|"WebSocket + HTTP<br/>só chaves públicas e pacotes cifrados"| RL
 ```
 
-**Regra de ouro:** tudo o que é secreto (senha, chaves privadas, chave de sessão, texto em claro) existe **apenas** dentro da API Local de cada usuário. O relé só enxerga chaves públicas, assinaturas, hashes e pacotes cifrados.
+**Regra de ouro:** as chaves de sessão e o texto em claro só ficam acessíveis na API Local de cada usuário; o histórico local é persistido em texto claro. O relé só enxerga chaves públicas, assinaturas, hashes, metadados e pacotes cifrados.
 
 ### Todas as chaves do sistema
 
@@ -60,9 +60,9 @@ flowchart LR
 | `relay_login_secret` | HKDF-SHA256 da senha | 256 bits | API Local | Enviada ao relé; lá fica só o **hash Argon2** | ⚠️ Só no login (e só o hash fica guardado) |
 | Identidade privada | ECDSA SECP384R1 | 384 bits | API Local (cadastro) | SQLite local, **cifrada** com `local_storage_key` | ❌ Nunca |
 | Identidade pública | ECDSA SECP384R1 | 384 bits | API Local | SQLite local + **relé** | ✅ Sim (é pública) |
-| Efêmera privada | ECDH SECP384R1 | 384 bits | API Local (a cada handshake) | Só na memória, durante o handshake | ❌ Nunca |
+| Efêmera privada | ECDH SECP384R1 | 384 bits | API Local (a cada handshake) | Memória; descartada após derivar a chave de sessão | ❌ Nunca |
 | Efêmera pública | ECDH SECP384R1 | 384 bits | API Local | Trafega no handshake (assinada) | ✅ Sim (é pública) |
-| Chave de sessão | HKDF-SHA256 do segredo ECDH | 256 bits | **Calculada** nos dois lados | Memória + SQLite **cifrada** com `local_storage_key` | ❌ Nunca |
+| Chave de sessão | HKDF-SHA256 do segredo ECDH | 256 bits | **Calculada** nos dois lados | Só na memória; descartada ao encerrar a sessão | ❌ Nunca |
 | `enc_key` | HKDF-SHA256 da chave de sessão | 256 bits | Calculada nos dois lados | Memória | ❌ Nunca |
 | `mac_key` | HKDF-SHA256 da chave de sessão | 256 bits | Calculada nos dois lados | Memória | ❌ Nunca |
 
@@ -317,7 +317,7 @@ sequenceDiagram
     A->>A: TOFU + verifica assinatura de B
     A->>A: S = a·B  →  HKDF  →  mesma chave de sessão
     A->>A: HKDF  →  enc_key e mac_key
-    Note over A,B: Cada lado salva a sessão cifrada no SQLite (handshake único)
+    Note over A,B: A chave privada ECDH é descartada; a chave de sessão fica apenas em memória
 ```
 
 **O que cada passo garante:**
@@ -376,13 +376,12 @@ flowchart TD
 A ordem importa: **primeiro** a autenticidade (HMAC), **depois** a decifragem, **depois** as regras anti-replay.
 
 ### Etapa G – Mensagem offline (Store-and-Forward)
-Se o destinatário está desconectado, o relé guarda o envelope **já cifrado** numa fila (`offline_messages`). Ao reconectar, o relé descarrega a fila e o cliente decifra normalmente. A fila **nunca** tem texto em claro. Como a fila é entregue **em ordem**, a regra de `seq` crescente funciona.
+Se o destinatário está desconectado, o relé guarda o envelope JSON numa fila (`offline_messages`). O payload de `CHAT_MESSAGE` já está cifrado ponta a ponta; o relé não cifra a fila separadamente, e remetente, destinatário, tipo e horário continuam visíveis. Ao reconectar, o relé descarrega a fila em ordem. Mensagens de uma sessão anterior podem não ser decifráveis depois de um novo handshake.
 
-### Etapa H – Reiniciar o backend e continuar
-1. Ao criar a sessão, a API Local salva no SQLite: a **chave de sessão cifrada** (Serpent com a `local_storage_key`), as chaves efêmeras públicas e os contadores `send_seq`/`recv_seq`.
-2. Se o backend reiniciar, o usuário faz **login**: a senha regenera a `local_storage_key`, que abre o cofre.
-3. As sessões são **restauradas** sem novo handshake.
-4. Os contadores continuam de onde pararam, então um replay depois do reinício também é barrado.
+### Etapa H – Encerrar e reiniciar a sessão
+1. A chave privada efêmera ECDH é descartada imediatamente após derivar a chave de sessão.
+2. A chave de sessão e os contadores anti-replay existem somente em memória; o SQLite não os persiste.
+3. Ao sair ou reiniciar o backend, as sessões terminam e é necessário um novo handshake. Mensagens antigas ainda pendentes no relé não podem ser decifradas pela nova sessão.
 
 ---
 
@@ -453,7 +452,7 @@ O envelope JSON que o relé encaminha:
 | `enc_key` e `mac_key`, Serpent-CBC, HMAC | [`serpent_enc.py`](../client/backend/src/backend/serpent_enc.py) → `SerpentProtocol` |
 | Sessão, Safety Number, cabeçalho anti-replay | [`session.py`](../client/backend/src/backend/session.py) → `SecureSession` |
 | Handshake, TOFU, entrega de mensagens | [`relay_client.py`](../client/backend/src/backend/relay_client.py) |
-| Cofre SQLite (identidade, sessões, contadores, TOFU) | [`storage.py`](../client/backend/src/backend/storage.py) |
+| Cofre SQLite (identidade, histórico, TOFU) | [`storage.py`](../client/backend/src/backend/storage.py) |
 | Login, cadastro e Split-Key no fluxo | [`local_auth.py`](../client/backend/src/backend/local_auth.py) |
 | Rotas HTTP da API Local | [`routes.py`](../client/backend/src/backend/routes.py) |
 | Relé: autenticação, amizades, roteamento, fila offline | [`server/src/server/__init__.py`](../server/src/server/__init__.py) e [`database.py`](../server/src/server/database.py) |
@@ -463,8 +462,8 @@ O envelope JSON que o relé encaminha:
 
 ## 8. Limitações honestas
 
-- **Sem forward secrecy contínuo:** a chave de sessão persiste e não é renovada. Se ela vazar, todas as mensagens daquela sessão ficam expostas. Melhoria: rotação periódica ou *ratchet*.
-- **Anti-replay com sequência estritamente crescente:** não tolera mensagens fora de ordem. Melhoria: janela deslizante.
+- **Sem forward secrecy contínuo (*ratchet*):** a chave da sessão ativa permanece em memória; se ela vazar, todas as mensagens daquela sessão ficam expostas. O logout ou encerramento do backend descarta a sessão, mas não há rotação por mensagem. Melhoria: *ratchet*.
+- **Anti-replay por sessão:** usa janela deslizante de 64 sequências, mas os contadores não persistem entre sessões. Um novo handshake cria novas chaves; mensagens antigas pendentes não podem ser decifradas.
 - **Split-Key com HKDF:** o HKDF é rápido; a proteção do cofre local depende da **força da senha**. Melhoria: KDF lento (Argon2/scrypt) também no cliente.
 - **Histórico local em texto claro:** as mensagens recebidas e enviadas ficam legíveis no SQLite. Melhoria: cifrar com a `local_storage_key`.
 - **Sem TLS nesta POC** e `CORS` liberado (`*`): adequado para demonstração local, não para produção.
@@ -516,8 +515,8 @@ No primeiro contato ele poderia entregar uma identidade falsa. O **Safety Number
 **13. O que acontece se um pacote for reenviado?**
 O `seq` já foi usado: o receptor descarta e registra `REPLAY DETECTADO`.
 
-**14. Por que o handshake acontece só uma vez?**
-A sessão é salva cifrada no SQLite local e restaurada no login. É uma troca: mais conveniência, menos renovação de chave (limitação declarada).
+**14. Por que um novo handshake pode acontecer após o login ou reinício?**
+Para manter forward secrecy, a chave privada ECDH é descartada após a derivação e a chave de sessão não é salva em disco. Sessões terminam no logout ou ao reiniciar o backend; mensagens cifradas antigas pendentes não podem ser decifradas pela nova sessão.
 
 **15. O que o relé guarda sobre mim?**
 Usuário, hash Argon2id do `relay_login_secret`, chave pública de identidade, lista de amigos e pacotes cifrados pendentes.

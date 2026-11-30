@@ -10,9 +10,10 @@ from .state import state
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Gerencia o desligamento limpo do listener WebSocket da API local."""
+    """Encerra o listener e descarta as chaves de sessão ao desligar a API local."""
     yield
     await stop_relay_listener()
+    state.clear_sessions()
 
 
 app = FastAPI(title="Shed Local API", lifespan=lifespan)

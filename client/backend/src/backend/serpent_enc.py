@@ -19,8 +19,7 @@ class SerpentProtocol:
         distintas usando SHA-256: uma exclusiva para cifrar os dados (enc_key) e outra 
         exclusiva para assinar (mac_key), evitando vulnerabilidades de reuso de chave.
 
-        `audit=False` silencia os logs didáticos (usado no cofre local, para que o conteúdo
-        protegido, como a chave de sessão salva no SQLite, nunca apareça nos logs).
+        `audit=False` silencia os logs didáticos quando este protocolo é usado em operações internas.
         """
         self._audit = audit
         kdf = HKDF(algorithm=hashes.SHA256(), length=64, salt=None, info=b'shed-enc-mac')
@@ -115,3 +114,7 @@ class SerpentProtocol:
                 f"Conteúdo extraído (cabeçalho anti-replay + texto): {msg}",
             )
         return msg
+
+    def clear(self) -> None:
+        self.enc_key = b""
+        self.mac_key = b""

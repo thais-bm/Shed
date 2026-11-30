@@ -93,7 +93,7 @@ def _build_key_exchange_envelope(tipo: str, contato: str, sessao: SecureSession)
 
 
 async def _establish_from_envelope(sessao: SecureSession, remetente: str, envelope: dict) -> None:
-    """Valida a assinatura ECDSA (com TOFU) do envelope recebido, deriva a chave de sessão Serpent e salva no SQLite."""
+    """Valida a assinatura ECDSA (com TOFU) e deriva a chave de sessão apenas em memória."""
     peer_id_pub = await fetch_and_pin_peer_identity_key(remetente)
     sig_hex = envelope.get("signature")
     sessao.establish_session(
@@ -106,26 +106,8 @@ async def _establish_from_envelope(sessao: SecureSession, remetente: str, envelo
         f"SESSÃO E2EE ESTABELECIDA com '{remetente}'.",
         f"Chave de sessão: fingerprint {SecurityAuditor.fingerprint(sessao.session_key)} (deve ser igual nos dois lados)\n"
         f"Safety Number  : {sessao.get_safety_number()} (conferir fora de banda)\n"
-        "Handshake único: a sessão será salva cifrada no SQLite e reaproveitada.",
+        "A chave de sessão permanece somente em memória; a chave privada ECDH efêmera foi descartada.",
     )
-    if state.username and state.local_storage_key and sessao.session_key and sessao.peer_public_key_pem:
-        LocalStorage(state.username).save_established_session(
-            contact_username=remetente,
-            session_key=sessao.session_key,
-            my_ephemeral_pub_pem=sessao.get_public_key(),
-            peer_ephemeral_pub_pem=sessao.peer_public_key_pem,
-            local_storage_key=state.local_storage_key,
-        )
-
-def persist_session_counters(contato: str, sessao: SecureSession) -> None:
-    """Grava os contadores anti-replay da sessão no SQLite local."""
-    if state.username:
-        LocalStorage(state.username).update_session_counters(
-            contato,
-            sessao.send_seq,
-            sessao.recv_seq,
-            sessao.recv_window.bitmap,
-        )
 
 
 async def send_handshake_init(contato: str, current_user: str) -> SecureSession:
@@ -176,7 +158,6 @@ async def flush_pending_handshake_messages(contato: str, ws) -> None:
             "to": contato,
             "payload": sessao.encrypt(texto).hex(),
         }
-        persist_session_counters(contato, sessao)
         await ws.send(json.dumps(mensagem))
         SecurityAuditor.log_step(
             "API",
@@ -187,7 +168,6 @@ async def flush_pending_handshake_messages(contato: str, ws) -> None:
     for payload_hex in pendentes_entrada:
         try:
             texto_limpo = sessao.decrypt(bytes.fromhex(payload_hex))
-            persist_session_counters(contato, sessao)
             SecurityAuditor.log_step("API", f"Mensagem retida de {contato} decifrada:", texto_limpo)
             LocalStorage(state.username).save_message(contact_username=contato, is_sender=False, content=texto_limpo)
         except Exception as exc:
@@ -211,12 +191,12 @@ async def _handle_offline_queued(ws, remetente: str, envelope: dict) -> None:
 async def _handle_key_exchange_init(ws, remetente: str, envelope: dict) -> None:
     sessao_atual = state.active_sessions.get(remetente)
 
-    # 1. Se a sessão já está estabelecida, ignora qualquer novo pedido de handshake!
-    if sessao_atual and sessao_atual.is_established:
-        SecurityAuditor.log_step(
-            "API",
-            f"Convite KEY_EXCHANGE_INIT de '{remetente}' ignorado: Sessão E2EE já estabelecida anteriormente.",
-        )
+    if (
+        sessao_atual
+        and sessao_atual.is_established
+        and sessao_atual.peer_public_key_pem == envelope["public_key"].encode("utf-8")
+    ):
+        SecurityAuditor.log_step("API", f"KEY_EXCHANGE_INIT duplicado de '{remetente}' ignorado.")
         return
 
     # 2. Resolução de Glare (ambos enviaram KEY_EXCHANGE_INIT simultaneamente):
@@ -228,14 +208,21 @@ async def _handle_key_exchange_init(ws, remetente: str, envelope: dict) -> None:
                 f"Handshake simultâneo detectado com '{remetente}'. Mantendo nosso convite prioritário.",
             )
             return
-
     SecurityAuditor.banner(
         f"CHAVES 3/4 - HANDSHAKE RECEBIDO DE '{remetente}'",
         "Validando assinatura ECDSA e identidade (TOFU) antes de aceitar a chave efêmera.",
     )
     SecurityAuditor.log_step("HANDSHAKE", f"KEY_EXCHANGE_INIT recebido de '{remetente}'.")
     nova_sessao = SecureSession()
-    await _establish_from_envelope(nova_sessao, remetente, envelope)
+    estabelecida = False
+    try:
+        await _establish_from_envelope(nova_sessao, remetente, envelope)
+        estabelecida = True
+    finally:
+        if not estabelecida:
+            nova_sessao.close()
+    if sessao_atual:
+        sessao_atual.close()
     state.active_sessions[remetente] = nova_sessao
 
     resposta = _build_key_exchange_envelope("KEY_EXCHANGE_REPLY", remetente, nova_sessao)
@@ -271,7 +258,6 @@ async def _handle_chat_message(ws, remetente: str, envelope: dict) -> None:
     except ReplayError as exc:
         SecurityAuditor.log_step("API", f"REPLAY/mensagem inválida de '{remetente}' descartada.", str(exc))
         return
-    persist_session_counters(remetente, sessao)
     SecurityAuditor.log_step("API", f"Nova mensagem recebida de {remetente}", texto_limpo)
     LocalStorage(state.username).save_message(contact_username=remetente, is_sender=False, content=texto_limpo)
 

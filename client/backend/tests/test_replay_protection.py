@@ -1,5 +1,6 @@
 # client/backend/tests/test_replay_protection.py
 import json
+import sqlite3
 import time
 
 import pytest
@@ -108,87 +109,24 @@ def test_rejeicao_nao_avanca_contador():
     assert bob.decrypt(alice.encrypt("b")) == "b"
 
 
-def test_contadores_sobrevivem_a_restauracao_da_sessao():
-    alice, bob = _par_estabelecido()
-    p1 = alice.encrypt("antes do restart")
-    bob.decrypt(p1)
-
-    bob_restaurado = SecureSession.from_persisted_state(
-        session_key=bob.session_key,
-        my_pub_pem=bob.get_public_key(),
-        peer_pub_pem=bob.peer_public_key_pem,
-        send_seq=bob.send_seq,
-        recv_seq=bob.recv_seq,
-    )
-    # Replay após reiniciar o backend continua barrado
-    with pytest.raises(ReplayError):
-        bob_restaurado.decrypt(p1)
-    assert bob_restaurado.decrypt(alice.encrypt("depois do restart")) == "depois do restart"
-
-
-def test_bitmap_de_replay_sobrevive_a_restauracao_da_sessao():
-    alice, bob = _par_estabelecido()
-    p1, p2 = alice.encrypt("um"), alice.encrypt("dois")
-    assert bob.decrypt(p2) == "dois"
-
-    bob_restaurado = SecureSession.from_persisted_state(
-        session_key=bob.session_key,
-        my_pub_pem=bob.get_public_key(),
-        peer_pub_pem=bob.peer_public_key_pem,
-        send_seq=bob.send_seq,
-        recv_seq=bob.recv_seq,
-        recv_bitmap=bob.recv_window.bitmap,
-    )
-    assert bob_restaurado.decrypt(p1) == "um"
-    with pytest.raises(ReplayError):
-        bob_restaurado.decrypt(p1)
-
-
-def test_contadores_persistidos_no_sqlite(tmp_path, monkeypatch):
+def test_tabela_de_sessoes_legadas_e_removida_do_sqlite(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    storage = LocalStorage("alice_replay_test")
-    chave_local = b"\x01" * 32
-    alice, bob = _par_estabelecido()
+    db_dir = tmp_path / "data"
+    db_dir.mkdir()
+    db_path = db_dir / "alice_history.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "CREATE TABLE established_sessions (contact_username TEXT, encrypted_session_key BLOB)"
+        )
+        conn.execute(
+            "INSERT INTO established_sessions VALUES (?, ?)",
+            ("bob", b"legacy-encrypted-session-key"),
+        )
 
-    storage.save_established_session(
-        contact_username="bob",
-        session_key=alice.session_key,
-        my_ephemeral_pub_pem=alice.get_public_key(),
-        peer_ephemeral_pub_pem=alice.peer_public_key_pem,
-        local_storage_key=chave_local,
-    )
-    alice.encrypt("1")
-    alice.encrypt("2")
-    storage.update_session_counters("bob", alice.send_seq, alice.recv_seq)
+    LocalStorage("alice")
 
-    restauradas = LocalStorage("alice_replay_test").load_all_established_sessions(chave_local)
-    assert restauradas["bob"].send_seq == 2
-    assert restauradas["bob"].recv_seq == 0
-
-
-def test_bitmap_persistido_no_sqlite_mantem_janela_anti_replay(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    storage = LocalStorage("bob_replay_test")
-    chave_local = b"\x02" * 32
-    alice, bob = _par_estabelecido()
-    p1, p2 = alice.encrypt("um"), alice.encrypt("dois")
-
-    storage.save_established_session(
-        contact_username="alice",
-        session_key=bob.session_key,
-        my_ephemeral_pub_pem=bob.get_public_key(),
-        peer_ephemeral_pub_pem=bob.peer_public_key_pem,
-        local_storage_key=chave_local,
-    )
-    assert bob.decrypt(p2) == "dois"
-    storage.update_session_counters(
-        "alice",
-        bob.send_seq,
-        bob.recv_seq,
-        bob.recv_window.bitmap,
-    )
-
-    bob_restaurado = LocalStorage("bob_replay_test").load_all_established_sessions(chave_local)["alice"]
-    assert bob_restaurado.decrypt(p1) == "um"
-    with pytest.raises(ReplayError):
-        bob_restaurado.decrypt(p1)
+    with sqlite3.connect(db_path) as conn:
+        table = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'established_sessions'"
+        ).fetchone()
+    assert table is None

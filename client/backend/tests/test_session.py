@@ -21,6 +21,10 @@ def test_fluxo_completo_com_safety_number():
 
     assert alice.is_established
     assert bob.is_established
+    assert alice.private_key is None
+    assert bob.private_key is None
+    assert alice.ecdh is None
+    assert bob.ecdh is None
 
     # 3. Verificação do Safety Number
     safety_alice = alice.get_safety_number()
@@ -41,6 +45,42 @@ def test_fluxo_completo_com_safety_number():
     msg_bob = "Confirmado Alice! Canal Serpent + HMAC ativo."
     payload_bob = bob.encrypt(msg_bob)
     assert alice.decrypt(payload_bob) == msg_bob
+
+
+def test_encerrar_sessao_descarta_chaves_em_memoria():
+    alice, bob = SecureSession(), SecureSession()
+    alice.establish_session(bob.get_public_key())
+    bob.establish_session(alice.get_public_key())
+    alice_protocol = alice.serpent
+    alice_rotation_protocol = alice.key_rotations.get_protocol(
+        alice.key_rotations.current_epoch()
+    )
+
+    alice.close()
+
+    assert not alice.is_established
+    assert alice.private_key is None
+    assert alice.session_key is None
+    assert alice_protocol.enc_key == b""
+    assert alice_protocol.mac_key == b""
+    assert alice_rotation_protocol.enc_key == b""
+    assert alice_rotation_protocol.mac_key == b""
+    with pytest.raises(RuntimeError):
+        alice.encrypt("sessão encerrada")
+
+
+def test_chave_de_sessao_antiga_nao_decifra_apos_novo_handshake():
+    alice, bob = SecureSession(), SecureSession()
+    alice.establish_session(bob.get_public_key())
+    bob.establish_session(alice.get_public_key())
+    pacote_antigo = alice.encrypt("mensagem antiga")
+
+    alice_nova, bob_novo = SecureSession(), SecureSession()
+    alice_nova.establish_session(bob_novo.get_public_key())
+    bob_novo.establish_session(alice_nova.get_public_key())
+
+    with pytest.raises(ValueError, match="HMAC"):
+        bob_novo.decrypt(pacote_antigo)
 
 
 def test_ataque_mitm_completo_com_deteccao_safety_number():
