@@ -1,12 +1,23 @@
 import json
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect, status
+from fastapi import (
+    Depends,
+    FastAPI,
+    HTTPException,
+    Query,
+    Request,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordRequestForm
 
 from .audit import RelayAuditor
 from .auth import (
+    DUMMY_PASSWORD_HASH,
+    authentication_rate_limiter,
     create_access_token,
     get_current_user,
     hash_password,
@@ -73,9 +84,14 @@ async def relay_audit_log() -> dict[str, list[dict]]:
 )
 async def register_user(
     payload: RegisterRequest,
+    request: Request,
     db: RelayDatabase = Depends(get_db),
 ) -> TokenResponse:
     username = payload.username.strip().lower()
+    authentication_rate_limiter.check(
+        request.client.host if request.client else "unknown",
+        username,
+    )
     pwd_hash = hash_password(payload.password)
 
     try:
@@ -116,8 +132,12 @@ def _authenticate_and_issue_token(
 ) -> TokenResponse:
     normalized = username.strip().lower()
     user = db.get_user(normalized)
+    password_matches = verify_password(
+        password,
+        user["password_hash"] if user is not None else DUMMY_PASSWORD_HASH,
+    )
 
-    if user is None or not verify_password(password, user["password_hash"]):
+    if user is None or not password_matches:
         RelayAuditor.log_step("AUTH", f"Tentativa de login recusada para '{normalized}'.")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -133,18 +153,28 @@ def _authenticate_and_issue_token(
 @app.post("/auth/login", response_model=TokenResponse, tags=["Autenticação"])
 async def login_user(
     payload: LoginRequest,
+    request: Request,
     db: RelayDatabase = Depends(get_db),
 ) -> TokenResponse:
     """Login via JSON (utilizado pela API local e clientes externos)."""
+    authentication_rate_limiter.check(
+        request.client.host if request.client else "unknown",
+        payload.username,
+    )
     return _authenticate_and_issue_token(payload.username, payload.password, db)
 
 
 @app.post("/auth/token", response_model=TokenResponse, include_in_schema=False)
 async def login_swagger_oauth2(
+    request: Request,
     form_data: OAuth2PasswordRequestForm = Depends(),
     db: RelayDatabase = Depends(get_db),
 ) -> TokenResponse:
     """Endpoint OAuth2 interno acionado pelo botão 'Authorize' (Username + Password) do Swagger UI."""
+    authentication_rate_limiter.check(
+        request.client.host if request.client else "unknown",
+        form_data.username,
+    )
     return _authenticate_and_issue_token(form_data.username, form_data.password, db)
 
 

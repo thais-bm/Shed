@@ -1,10 +1,13 @@
 import json
+
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from server import app, get_db
-from server.auth import INSECURE_DEVELOPMENT_SECRET
+import server
+from server.auth import AuthenticationRateLimiter, INSECURE_DEVELOPMENT_SECRET
 from server.database import RelayDatabase
 
 
@@ -13,11 +16,87 @@ def client(tmp_path, monkeypatch):
     test_db_path = tmp_path / "test_relay.db"
     test_db = RelayDatabase(db_path=test_db_path)
     monkeypatch.setenv("SHED_JWT_SECRET", "test-only-jwt-secret-" + "x" * 32)
+    server.authentication_rate_limiter.clear()
 
     app.dependency_overrides[get_db] = lambda: test_db
     with TestClient(app) as test_client:
         yield test_client
     app.dependency_overrides.clear()
+
+
+def test_login_uses_same_error_for_unknown_user_and_wrong_password(client):
+    registration = client.post(
+        "/auth/register",
+        json={"username": "known-user", "password": "correct-password"},
+    )
+    assert registration.status_code == 201
+
+    unknown_user = client.post(
+        "/auth/login",
+        json={"username": "missing-user", "password": "wrong-password"},
+    )
+    wrong_password = client.post(
+        "/auth/login",
+        json={"username": "known-user", "password": "wrong-password"},
+    )
+
+    assert unknown_user.status_code == wrong_password.status_code == 401
+    assert unknown_user.json() == wrong_password.json()
+
+
+def test_login_and_oauth_token_share_ip_and_username_limits(client, monkeypatch):
+    client.post(
+        "/auth/register",
+        json={"username": "known-user", "password": "correct-password"},
+    )
+    monkeypatch.setattr(server, "authentication_rate_limiter", AuthenticationRateLimiter(2, 60))
+
+    unknown_user = client.post(
+        "/auth/login",
+        json={"username": "missing-user", "password": "wrong-password"},
+    )
+    wrong_password = client.post(
+        "/auth/login",
+        json={"username": "known-user", "password": "wrong-password"},
+    )
+    limited = client.post(
+        "/auth/token",
+        data={"username": "known-user", "password": "correct-password"},
+    )
+
+    assert unknown_user.status_code == wrong_password.status_code == 401
+    assert limited.status_code == 429
+    assert limited.headers["retry-after"]
+
+
+def test_register_is_rate_limited_by_ip_and_username(client, monkeypatch):
+    monkeypatch.setattr(server, "authentication_rate_limiter", AuthenticationRateLimiter(2, 60))
+
+    first = client.post(
+        "/auth/register",
+        json={"username": "first-user", "password": "correct-password"},
+    )
+    second = client.post(
+        "/auth/register",
+        json={"username": "second-user", "password": "correct-password"},
+    )
+    limited = client.post(
+        "/auth/register",
+        json={"username": "third-user", "password": "correct-password"},
+    )
+
+    assert first.status_code == second.status_code == 201
+    assert limited.status_code == 429
+
+
+def test_rate_limit_tracks_username_across_client_ips():
+    limiter = AuthenticationRateLimiter(max_attempts=1, window_seconds=60)
+    limiter.check("192.0.2.1", "same-user")
+
+    with pytest.raises(HTTPException) as exc_info:
+        limiter.check("192.0.2.2", "same-user")
+
+    assert exc_info.value.status_code == 429
 
 
 @pytest.mark.parametrize(

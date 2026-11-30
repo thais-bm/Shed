@@ -67,7 +67,7 @@ Cada item indica o pilar atendido e um teste de aceite curto, que pode virar evi
 
 ## P0: Essenciais (rápidos e muito visíveis)
 
-- [ ] **Segredo JWT sem valor padrão** (Autenticidade, Confidencialidade)
+- [x] **Segredo JWT sem valor padrão** (Autenticidade, Confidencialidade)
   - Ler o segredo de variável de ambiente; recusar iniciar se ausente ou igual ao valor de desenvolvimento.
   - Aceite: subir o servidor sem o segredo falha com erro claro.
 - [ ] **Senha com KDF forte** (Confidencialidade)
@@ -82,7 +82,7 @@ Cada item indica o pilar atendido e um teste de aceite curto, que pode virar evi
 - [ ] **Sem segredos nos logs** (Confidencialidade)
   - Não registrar senha, hash, chaves, tokens nem texto claro das mensagens; auditoria só com evento e metadado.
   - Aceite: rodar um fluxo completo (registro, login, mensagem) e buscar nos logs por senha, chave e texto da mensagem: nada encontrado.
-- [ ] **Rate limit em login e registro** (Disponibilidade)
+- [x] **Rate limit em login e registro** (Disponibilidade)
   - Limitar tentativas por IP/usuário; mesma resposta de falha para conta inexistente e senha errada.
   - Aceite: N tentativas seguidas resultam em 429; as mensagens de erro são idênticas nos dois casos.
 

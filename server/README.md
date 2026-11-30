@@ -23,6 +23,13 @@ O servidor falha no startup se `SHED_JWT_SECRET` estiver ausente, for curto ou
 usar o segredo de desenvolvimento conhecido. Em produção, configure-o por um
 gerenciador de segredos; não use o segredo temporário de desenvolvimento.
 
+Login (`/auth/login` e `/auth/token`) e registro (`/auth/register`) compartilham
+um limite de 5 tentativas por IP e por nome de usuário em uma janela móvel de
+15 minutos. Ao exceder o limite, o servidor responde `429` com `Retry-After`.
+Falhas de login por usuário inexistente ou senha incorreta retornam a mesma
+resposta. O contador é mantido em memória por processo; implantações com vários
+workers devem usar um limitador compartilhado entre processos.
+
 O cliente local deve ser iniciado separadamente, na pasta `client/backend`,
 em outra porta:
 

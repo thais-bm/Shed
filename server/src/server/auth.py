@@ -1,4 +1,9 @@
+import hashlib
 import os
+import secrets
+import threading
+import time
+from collections import OrderedDict, deque
 from datetime import datetime, timedelta, timezone
 
 import jwt
@@ -14,6 +19,70 @@ ACCESS_TOKEN_EXPIRE_HOURS = 24
 
 # Motor Argon2 para hash seguro de senhas
 password_hasher = PasswordHash.recommended()
+DUMMY_PASSWORD_HASH = password_hasher.hash(secrets.token_urlsafe(32))
+
+
+class AuthenticationRateLimiter:
+    """Per-process sliding-window limits for authentication attempts."""
+
+    def __init__(
+        self,
+        max_attempts: int = 5,
+        window_seconds: int = 15 * 60,
+        max_buckets: int = 10_000,
+    ):
+        if max_attempts <= 0 or window_seconds <= 0 or max_buckets <= 0:
+            raise ValueError("Rate-limit settings must be positive.")
+        self.max_attempts = max_attempts
+        self.window_seconds = window_seconds
+        self.max_buckets = max_buckets
+        self._attempts: OrderedDict[str, deque[float]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def check(self, client_ip: str, username: str) -> None:
+        now = time.monotonic()
+        ip_key = hashlib.sha256(client_ip.encode("utf-8")).hexdigest()
+        username_key = hashlib.sha256(username.strip().lower().encode("utf-8")).hexdigest()
+        keys = (f"ip:{ip_key}", f"username:{username_key}")
+
+        with self._lock:
+            buckets = []
+            retry_after = 0
+            for key in keys:
+                attempts = self._attempts.get(key)
+                if attempts is None:
+                    attempts = deque()
+                else:
+                    self._attempts.move_to_end(key)
+                    while attempts and now - attempts[0] >= self.window_seconds:
+                        attempts.popleft()
+                buckets.append((key, attempts))
+                if len(attempts) >= self.max_attempts:
+                    retry_after = max(
+                        retry_after,
+                        int(self.window_seconds - (now - attempts[0]) + 0.999),
+                    )
+
+            if retry_after:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Muitas tentativas de autenticação. Tente novamente mais tarde.",
+                    headers={"Retry-After": str(max(1, retry_after))},
+                )
+
+            for key, attempts in buckets:
+                attempts.append(now)
+                self._attempts[key] = attempts
+                self._attempts.move_to_end(key)
+            while len(self._attempts) > self.max_buckets:
+                self._attempts.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._attempts.clear()
+
+
+authentication_rate_limiter = AuthenticationRateLimiter()
 
 # OAuth2PasswordBearer faz o botão "Authorize" do Swagger (/docs) pedir Username e Password!
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/token", auto_error=False)
