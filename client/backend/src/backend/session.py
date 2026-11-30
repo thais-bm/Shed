@@ -31,9 +31,11 @@ class SecureSession:
     deslizante de 64 sequências, rejeitando duplicatas e mensagens antigas fora da janela.
     """
 
-    def __init__(self):
+    def __init__(self, my_identity_public_key_pem: bytes | None = None):
         self.ecdh: ECDHManager | None = ECDHManager()
         self.identity_manager = IdentityKeyManager()
+        self.my_identity_public_key_pem = my_identity_public_key_pem
+        self.peer_identity_public_key_pem: bytes | None = None
         self.private_key, self.public_key = self.ecdh.generate_key_pair()
         self.key_rotations = None
         # A chave efêmera não muda durante a sessão: exporta para PEM uma única vez
@@ -77,6 +79,7 @@ class SecureSession:
                 ephemeral_public_key_pem=peer_public_key_pem,
                 signature=signature,
             )
+            self.peer_identity_public_key_pem = peer_identity_public_key_pem
 
         # 2. Guarda a chave pública recebida do par e deriva a chave simétrica
         self.peer_public_key_pem = peer_public_key_pem
@@ -107,11 +110,16 @@ class SecureSession:
         self.ecdh = None
 
     def get_safety_number(self) -> str:
-        if not self.is_established or self.peer_public_key_pem is None:
+        if not self.is_established:
             raise RuntimeError("A sessão precisa estar estabelecida para gerar o Safety Number.")
+        if self.my_identity_public_key_pem is None or self.peer_identity_public_key_pem is None:
+            raise RuntimeError(
+                "O Safety Number exige as chaves públicas de identidade permanentes dos dois participantes."
+            )
 
-        my_pub = self.get_public_key()
-        chaves_ordenadas = sorted([my_pub, self.peer_public_key_pem])
+        chaves_ordenadas = sorted(
+            [self.my_identity_public_key_pem, self.peer_identity_public_key_pem]
+        )
         digest = hashlib.sha256(chaves_ordenadas[0] + chaves_ordenadas[1]).digest()
 
         blocos = []

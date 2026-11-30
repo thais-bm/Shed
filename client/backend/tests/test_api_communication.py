@@ -80,7 +80,7 @@ def test_fluxo_completo_de_comunicacao_da_api(tmp_path, monkeypatch):
     # Bob (par remoto com sua própria Chave de Identidade e Sessão)
     bob_id_priv, bob_id_pub = id_mgr.generate_identity_key_pair()
     bob_id_pub_pem = id_mgr.export_public_key(bob_id_pub)
-    bob_session = SecureSession()
+    bob_session = SecureSession(bob_id_pub_pem)
 
     # =========================================================================
     # 2. Alice inicia o chat via API: POST /chat/start/bob
@@ -193,6 +193,7 @@ def test_novo_handshake_substitui_sessao_ativa(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(state, "username", "bob")
     monkeypatch.setattr(state, "identity_private_key", None)
+    monkeypatch.setattr(state, "identity_public_key_pem", None)
     monkeypatch.setattr(state, "active_sessions", {})
     monkeypatch.setattr(state, "pending_handshake_messages", {})
     monkeypatch.setattr(state, "pending_incoming_ciphertexts", {})

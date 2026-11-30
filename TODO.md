@@ -22,7 +22,7 @@ Há controles importantes implementados, mas a aplicação ainda **não deve ser
   - Derivação de chaves separadas (`enc_key` e `mac_key` de 256 bits) via `HKDF-SHA256`.
   - Cifragem simétrica Serpent em modo CBC com IV aleatório de 16 bytes e autenticação `HMAC-SHA256` (*Encrypt-then-MAC*).
 - [x] **Safety Number (`session.py`)**:
-  - Gera 6 blocos de 5 dígitos para comparação manual fora de banda. A implementação atual usa chaves públicas efêmeras da sessão; é necessário definir e testar uma impressão digital estável da identidade (P1).
+  - Gera 6 blocos de 5 dígitos a partir das chaves públicas permanentes de identidade para comparação manual fora de banda; TOFU bloqueia automaticamente a substituição de uma identidade já fixada.
 
 - [x] **Forward secrecy por sessão (`session.py`, `storage.py`, `local_auth.py`)**:
   - A chave privada efêmera ECDH é descartada após a derivação; a chave de sessão fica apenas em memória e registros legados de sessão são removidos do SQLite.
@@ -97,7 +97,7 @@ Cada item indica o pilar atendido e um teste de aceite curto, que pode virar evi
 - [x] **Proteção contra replay** (Integridade)
   - Contador ou ID de mensagem dentro do conteúdo autenticado; rejeitar repetidos e fora de ordem conforme a política escolhida.
   - Aceite: reenviar uma mensagem capturada é rejeitado.
-- [ ] **Safety Number estável** (Autenticidade)
+- [x] **Safety Number estável** (Autenticidade)
   - Derivado das chaves de identidade permanentes, não das efêmeras; alerta de TOFU quando a identidade muda, sem aceitar a troca automaticamente.
   - Aceite: o número se mantém entre sessões legítimas e muda se a identidade do contato mudar.
 - [x] **Forward secrecy por sessão** (Confidencialidade)

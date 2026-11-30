@@ -332,11 +332,11 @@ sequenceDiagram
 O TOFU confia no relé no **primeiro** contato (é o relé que entrega a identidade). Para fechar essa brecha, os usuários comparam um código **fora de banda** (telefone, pessoalmente).
 
 **Como é calculado** (`SecureSession.get_safety_number`):
-1. Pega as duas chaves públicas efêmeras (a minha e a do par) e as **ordena** (para os dois lados chegarem ao mesmo resultado).
-2. Calcula `SHA-256(chave_menor ‖ chave_maior)`.
+1. Pega as duas chaves públicas permanentes de identidade (a minha e a do par) e as **ordena** (para os dois lados chegarem ao mesmo resultado).
+2. Calcula `SHA-256(identidade_menor ‖ identidade_maior)`.
 3. Usa os primeiros 12 bytes: 6 pedaços de 2 bytes; cada pedaço, `mod 100000`, vira um bloco de **5 dígitos**.
 
-Resultado: `54876 13361 45884 59668 58004 19796`. Se houvesse um atacante no meio, Alice e Bob teriam chaves efêmeras **diferentes** de cada lado, e os números **divergiriam**.
+Resultado: `54876 13361 45884 59668 58004 19796`. O número permanece igual entre sessões enquanto as identidades não mudarem. Uma identidade diferente altera o código; o TOFU bloqueia a troca da chave fixada e não a aceita automaticamente.
 
 ### Etapa E – Envio de uma mensagem
 

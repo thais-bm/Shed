@@ -92,6 +92,13 @@ def _build_key_exchange_envelope(tipo: str, contato: str, sessao: SecureSession)
     return envelope
 
 
+def _new_secure_session() -> SecureSession:
+    identity_key = state.identity_public_key_pem
+    return SecureSession(
+        my_identity_public_key_pem=identity_key.encode("utf-8") if identity_key else None
+    )
+
+
 async def _establish_from_envelope(sessao: SecureSession, remetente: str, envelope: dict) -> None:
     """Valida a assinatura ECDSA (com TOFU) e deriva a chave de sessão apenas em memória."""
     peer_id_pub = await fetch_and_pin_peer_identity_key(remetente)
@@ -101,11 +108,16 @@ async def _establish_from_envelope(sessao: SecureSession, remetente: str, envelo
         signature=bytes.fromhex(sig_hex) if sig_hex else None,
         peer_identity_public_key_pem=peer_id_pub,
     )
+    safety_number_detail = (
+        f"Safety Number  : {sessao.get_safety_number()} (conferir fora de banda)\n"
+        if sessao.my_identity_public_key_pem and sessao.peer_identity_public_key_pem
+        else "Safety Number indisponível: as identidades permanentes não estão disponíveis.\n"
+    )
     SecurityAuditor.log_step(
         "HANDSHAKE",
         f"SESSÃO E2EE ESTABELECIDA com '{remetente}'.",
         f"Chave de sessão: fingerprint {SecurityAuditor.fingerprint(sessao.session_key)} (deve ser igual nos dois lados)\n"
-        f"Safety Number  : {sessao.get_safety_number()} (conferir fora de banda)\n"
+        f"{safety_number_detail}"
         "A chave de sessão permanece somente em memória; a chave privada ECDH efêmera foi descartada.",
     )
 
@@ -127,7 +139,7 @@ async def send_handshake_init(contato: str, current_user: str) -> SecureSession:
         f"CHAVES 3/4 - HANDSHAKE COM '{contato}' (iniciado por '{current_user}')",
         "ECDH autenticado por ECDSA: troca só de chaves PÚBLICAS, assinadas.",
     )
-    sessao = SecureSession()
+    sessao = _new_secure_session()
     state.active_sessions[contato] = sessao
     convite = _build_key_exchange_envelope("KEY_EXCHANGE_INIT", contato, sessao)
     await state.relay_websocket.send(json.dumps(convite))
@@ -213,7 +225,7 @@ async def _handle_key_exchange_init(ws, remetente: str, envelope: dict) -> None:
         "Validando assinatura ECDSA e identidade (TOFU) antes de aceitar a chave efêmera.",
     )
     SecurityAuditor.log_step("HANDSHAKE", f"KEY_EXCHANGE_INIT recebido de '{remetente}'.")
-    nova_sessao = SecureSession()
+    nova_sessao = _new_secure_session()
     estabelecida = False
     try:
         await _establish_from_envelope(nova_sessao, remetente, envelope)

@@ -117,3 +117,4 @@ def test_tofu_pinning_detects_rogue_relay_identity_swap(tmp_path):
     # 3º contato: Relé malicioso tenta enviar a chave de identidade do hacker no lugar da de Alice
     with pytest.raises(ValueError, match="ALERTA MITM \\(TOFU\\)"):
         bob_db.verify_or_pin_contact_identity("alice", hacker_fake_pem)
+    assert bob_db.get_pinned_contact_identity("alice").strip() == alice_real_pem.strip()

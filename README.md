@@ -62,7 +62,7 @@ flowchart LR
     $$\text{Payload} = \underbrace{\text{IV}}_{16\text{B}} \;\parallel\; \underbrace{\text{Texto Cifrado (Serpent)}}_{N \times 16\text{B}} \;\parallel\; \underbrace{\text{HMAC-SHA256}}_{32\text{B}}$$
   - O destinatário valida o lacre HMAC **antes** de tentar decifrar qualquer byte.
 - **Código de Segurança (*Safety Number*)** ([`session.py`](client/backend/src/backend/session.py)):
-  - Impressão digital determinística de 6 blocos de 5 dígitos (`SHA-256` das chaves públicas ordenadas) para conferência fora de banda.
+  - Impressão digital estável de 6 blocos de 5 dígitos (`SHA-256` das chaves públicas de identidade permanentes ordenadas) para conferência fora de banda; TOFU bloqueia uma troca automática de identidade.
 
 #### 🌐 Servidor Relé Central (`server/src/server/`)
 - **Autenticação Argon2 + JWT (`OAuth2PasswordBearer`)** ([`auth.py`](server/src/server/auth.py) & [`__init__.py`](server/src/server/__init__.py)):

@@ -167,7 +167,10 @@ async def obter_safety_number(
     sessao = state.active_sessions.get(contato.strip().lower())
     if not sessao or not sessao.is_established:
         raise HTTPException(status_code=400, detail="Sessão não estabelecida.")
-    return {"safety_number": sessao.get_safety_number()}
+    try:
+        return {"safety_number": sessao.get_safety_number()}
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @chat_router.get("/history/{contato}")

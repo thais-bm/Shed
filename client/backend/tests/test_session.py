@@ -1,23 +1,41 @@
 # client/backend/tests/test_session.py
 import pytest
+from backend.crypto import IdentityKeyManager
 from backend.session import SecureSession
 
 
+def _establish_pair(alice_identity, bob_identity):
+    alice_private, alice_public_pem = alice_identity
+    bob_private, bob_public_pem = bob_identity
+    alice = SecureSession(alice_public_pem)
+    bob = SecureSession(bob_public_pem)
+
+    alice_ephemeral_pem, alice_signature = alice.get_signed_public_key(alice_private)
+    bob_ephemeral_pem, bob_signature = bob.get_signed_public_key(bob_private)
+    alice.establish_session(
+        bob_ephemeral_pem,
+        signature=bob_signature,
+        peer_identity_public_key_pem=bob_public_pem,
+    )
+    bob.establish_session(
+        alice_ephemeral_pem,
+        signature=alice_signature,
+        peer_identity_public_key_pem=alice_public_pem,
+    )
+    return alice, bob
+
+
+def _generate_identity():
+    manager = IdentityKeyManager()
+    private_key, public_key = manager.generate_identity_key_pair()
+    return private_key, manager.export_public_key(public_key)
+
+
 def test_fluxo_completo_com_safety_number():
-    """Valida o ciclo de vida da sessão: handshake, safety number e cifragem bidirecional."""
-    # 1. Instanciação dos participantes
-    alice = SecureSession()
-    bob = SecureSession()
-
-    assert not alice.is_established
-    assert not bob.is_established
-
-    # 2. Handshake (troca de chaves públicas)
-    pk_alice = alice.get_public_key()
-    pk_bob = bob.get_public_key()
-
-    alice.establish_session(pk_bob)
-    bob.establish_session(pk_alice)
+    """Valida sessão, Safety Number baseado em identidade e cifragem bidirecional."""
+    alice_identity = _generate_identity()
+    bob_identity = _generate_identity()
+    alice, bob = _establish_pair(alice_identity, bob_identity)
 
     assert alice.is_established
     assert bob.is_established
@@ -45,6 +63,30 @@ def test_fluxo_completo_com_safety_number():
     msg_bob = "Confirmado Alice! Canal Serpent + HMAC ativo."
     payload_bob = bob.encrypt(msg_bob)
     assert alice.decrypt(payload_bob) == msg_bob
+
+
+def test_safety_number_e_estavel_entre_sessoes_e_muda_com_identidade():
+    alice_identity = _generate_identity()
+    bob_identity = _generate_identity()
+    alice_first, bob_first = _establish_pair(alice_identity, bob_identity)
+    alice_second, bob_second = _establish_pair(alice_identity, bob_identity)
+
+    safety_number = alice_first.get_safety_number()
+    assert safety_number == bob_first.get_safety_number()
+    assert safety_number == alice_second.get_safety_number()
+    assert safety_number == bob_second.get_safety_number()
+
+    bob_new_identity = _generate_identity()
+    alice_after_change, _ = _establish_pair(alice_identity, bob_new_identity)
+    assert alice_after_change.get_safety_number() != safety_number
+
+
+def test_safety_number_indisponivel_sem_identidades_permanentes():
+    alice, bob = SecureSession(), SecureSession()
+    alice.establish_session(bob.get_public_key())
+
+    with pytest.raises(RuntimeError, match="identidade permanentes"):
+        alice.get_safety_number()
 
 
 def test_encerrar_sessao_descarta_chaves_em_memoria():
@@ -93,24 +135,49 @@ def test_ataque_mitm_completo_com_deteccao_safety_number():
     4. Detecção conclusiva do ataque através da divergência do Safety Number.
     """
     # 1. Instâncias legítimas e o atacante na rede
-    alice = SecureSession()
-    bob = SecureSession()
+    alice_identity = _generate_identity()
+    bob_identity = _generate_identity()
+    attacker_identity = _generate_identity()
+    alice = SecureSession(alice_identity[1])
+    bob = SecureSession(bob_identity[1])
 
     # O atacante precisa de 2 instâncias para intermediar os dois canais
-    atacante_lado_alice = SecureSession()
-    atacante_lado_bob = SecureSession()
+    atacante_lado_alice = SecureSession(attacker_identity[1])
+    atacante_lado_bob = SecureSession(attacker_identity[1])
 
     # 2. Interceptação do Handshake (Troca de Chaves Públicas)
-    pk_alice = alice.get_public_key()
-    pk_bob = bob.get_public_key()
+    pk_alice, sig_alice = alice.get_signed_public_key(alice_identity[0])
+    pk_bob, sig_bob = bob.get_signed_public_key(bob_identity[0])
+    pk_attacker_alice, sig_attacker_alice = atacante_lado_alice.get_signed_public_key(
+        attacker_identity[0]
+    )
+    pk_attacker_bob, sig_attacker_bob = atacante_lado_bob.get_signed_public_key(
+        attacker_identity[0]
+    )
 
     # Alice acha que recebeu a chave de Bob, mas recebeu a do atacante
-    alice.establish_session(atacante_lado_alice.get_public_key())
-    atacante_lado_alice.establish_session(pk_alice)
+    alice.establish_session(
+        pk_attacker_alice,
+        signature=sig_attacker_alice,
+        peer_identity_public_key_pem=attacker_identity[1],
+    )
+    atacante_lado_alice.establish_session(
+        pk_alice,
+        signature=sig_alice,
+        peer_identity_public_key_pem=alice_identity[1],
+    )
 
     # Bob acha que recebeu a chave de Alice, mas recebeu a do atacante
-    bob.establish_session(atacante_lado_bob.get_public_key())
-    atacante_lado_bob.establish_session(pk_bob)
+    bob.establish_session(
+        pk_attacker_bob,
+        signature=sig_attacker_bob,
+        peer_identity_public_key_pem=attacker_identity[1],
+    )
+    atacante_lado_bob.establish_session(
+        pk_bob,
+        signature=sig_bob,
+        peer_identity_public_key_pem=bob_identity[1],
+    )
 
     # 3. Alice envia mensagem confidencial
     msg_original = "Alice: Transfere R$ 100 para o Bob"
