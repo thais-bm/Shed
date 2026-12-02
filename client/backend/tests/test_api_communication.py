@@ -247,3 +247,83 @@ def test_novo_handshake_substitui_sessao_ativa(tmp_path, monkeypatch):
         state.clear_sessions()
         new_alice_session.close()
         old_alice_session.close()
+
+
+def test_offline_delivery_sends_ack_after_handler(monkeypatch):
+    class AckWebSocket:
+        def __init__(self) -> None:
+            self.sent_messages: list[dict] = []
+
+        async def send(self, raw_json: str) -> None:
+            self.sent_messages.append(json.loads(raw_json))
+
+    handled = []
+
+    async def handle_message(ws, sender, envelope):
+        handled.append((sender, envelope))
+
+    websocket = AckWebSocket()
+    monkeypatch.setattr(state, "username", "bob")
+    monkeypatch.setattr(relay_client, "_ENVELOPE_HANDLERS", {"CHAT_MESSAGE": handle_message})
+
+    asyncio.run(
+        relay_client._handle_offline_delivery(
+            websocket,
+            {
+                "type": "OFFLINE_DELIVERY",
+                "id": 42,
+                "envelope": {
+                    "type": "CHAT_MESSAGE",
+                    "from": "alice",
+                    "to": "bob",
+                    "payload": "ciphertext",
+                },
+            },
+        )
+    )
+
+    assert handled == [
+        (
+            "alice",
+            {
+                "type": "CHAT_MESSAGE",
+                "from": "alice",
+                "to": "bob",
+                "payload": "ciphertext",
+            },
+        )
+    ]
+    assert websocket.sent_messages == [
+        {"type": "OFFLINE_ACK", "from": "bob", "id": 42}
+    ]
+
+
+def test_local_api_rejects_oversized_http_and_invalid_username(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(state, "username", "alice")
+    monkeypatch.setattr(state, "relay_jwt_token", "test-token-alice")
+    auth_headers = {"Authorization": "Bearer test-token-alice"}
+    client = TestClient(app)
+
+    oversized_http = client.post(
+        "/auth/login",
+        content=b"x" * (256 * 1024 + 1),
+        headers={"Content-Type": "application/json"},
+    )
+    assert oversized_http.status_code == 413
+
+    invalid_username = client.post(
+        "/auth/register",
+        json={"username": "a" * 33, "password": "password123"},
+    )
+    assert invalid_username.status_code == 422
+
+    invalid_contact = client.post(f"/chat/start/{'a' * 33}", headers=auth_headers)
+    assert invalid_contact.status_code == 422
+
+    oversized_message = client.post(
+        "/chat/send/alice",
+        json={"text": "😀" * 1000},
+        headers=auth_headers,
+    )
+    assert oversized_message.status_code == 422

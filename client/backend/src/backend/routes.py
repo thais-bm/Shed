@@ -1,9 +1,11 @@
 # client/backend/src/backend/routes.py
 import json
-from fastapi import APIRouter, Depends, HTTPException, Query
+from typing import Annotated
+from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from fastapi.security import OAuth2PasswordRequestForm
 
 from .audit import SecurityAuditor
+from .limits import MAX_USERNAME_LENGTH, MIN_USERNAME_LENGTH, USERNAME_PATTERN
 from .local_auth import (
     get_relay_auth_headers,
     logout_offline_mode,
@@ -18,6 +20,14 @@ from .storage import LocalStorage
 auth_router = APIRouter(prefix="/auth", tags=["Autenticação"])
 friends_router = APIRouter(tags=["Amigos & Descoberta"])
 chat_router = APIRouter(prefix="/chat", tags=["Chat E2EE"])
+UsernamePath = Annotated[
+    str,
+    Path(
+        min_length=MIN_USERNAME_LENGTH,
+        max_length=MAX_USERNAME_LENGTH,
+        pattern=USERNAME_PATTERN,
+    ),
+]
 
 
 # =============================================================================
@@ -50,7 +60,7 @@ async def logout_modo_offline(current_user: str = Depends(require_authenticated_
 # =============================================================================
 @friends_router.get("/users/search")
 async def buscar_usuarios(
-    q: str = Query(..., min_length=1),
+    q: str = Query(..., min_length=1, max_length=MAX_USERNAME_LENGTH),
     headers: dict[str, str] = Depends(get_relay_auth_headers),
 ):
     return await relay_request("GET", "/users/search", headers=headers, params={"q": q})
@@ -62,22 +72,34 @@ async def listar_amigos(headers: dict[str, str] = Depends(get_relay_auth_headers
 
 
 @friends_router.post("/friends/request/{contato}")
-async def enviar_solicitacao_amizade(contato: str, headers: dict[str, str] = Depends(get_relay_auth_headers)):
+async def enviar_solicitacao_amizade(
+    contato: UsernamePath,
+    headers: dict[str, str] = Depends(get_relay_auth_headers),
+):
     return await relay_request("POST", f"/friends/request/{contato}", headers=headers)
 
 
 @friends_router.post("/friends/accept/{contato}")
-async def aceitar_solicitacao_amizade(contato: str, headers: dict[str, str] = Depends(get_relay_auth_headers)):
+async def aceitar_solicitacao_amizade(
+    contato: UsernamePath,
+    headers: dict[str, str] = Depends(get_relay_auth_headers),
+):
     return await relay_request("POST", f"/friends/accept/{contato}", headers=headers)
 
 
 @friends_router.post("/friends/reject/{contato}")
-async def recusar_solicitacao_amizade(contato: str, headers: dict[str, str] = Depends(get_relay_auth_headers)):
+async def recusar_solicitacao_amizade(
+    contato: UsernamePath,
+    headers: dict[str, str] = Depends(get_relay_auth_headers),
+):
     return await relay_request("POST", f"/friends/reject/{contato}", headers=headers)
 
 
 @friends_router.delete("/friends/{contato}")
-async def remover_amigo(contato: str, headers: dict[str, str] = Depends(get_relay_auth_headers)):
+async def remover_amigo(
+    contato: UsernamePath,
+    headers: dict[str, str] = Depends(get_relay_auth_headers),
+):
     contato_limpo = contato.strip().lower()
     res = await relay_request("DELETE", f"/friends/{contato_limpo}", headers=headers)
     sessao = state.active_sessions.pop(contato_limpo, None)
@@ -93,7 +115,7 @@ async def remover_amigo(contato: str, headers: dict[str, str] = Depends(get_rela
 # =============================================================================
 @chat_router.post("/start/{contato}")
 async def iniciar_chat(
-    contato: str,
+    contato: UsernamePath,
     current_user: str = Depends(require_authenticated_user),
 ):
     """O React chama esta rota quando o usuário clica num contato para iniciar o handshake."""
@@ -115,7 +137,7 @@ async def iniciar_chat(
 
 @chat_router.post("/send/{contato}")
 async def enviar_mensagem(
-    contato: str,
+    contato: UsernamePath,
     payload: MessagePayload,
     current_user: str = Depends(require_authenticated_user),
 ):
@@ -160,7 +182,7 @@ async def enviar_mensagem(
 
 @chat_router.get("/safety-number/{contato}")
 async def obter_safety_number(
-    contato: str,
+    contato: UsernamePath,
     current_user: str = Depends(require_authenticated_user),
 ):
     """O React chama esta rota para preencher o modal de segurança."""
@@ -175,7 +197,7 @@ async def obter_safety_number(
 
 @chat_router.get("/history/{contato}")
 async def obter_historico(
-    contato: str,
+    contato: UsernamePath,
     current_user: str = Depends(require_authenticated_user),
 ):
     """O React chama esta rota para carregar as mensagens antigas da tela."""

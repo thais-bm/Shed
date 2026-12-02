@@ -7,6 +7,7 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 
 from .crypto import IdentityKeyManager, PasswordKeyDeriver
+from .limits import MAX_PASSWORD_LENGTH, is_valid_username
 from .relay_client import relay_request, restart_relay_listener, stop_relay_listener
 from .state import AuthCredentialsPayload, state
 from .storage import LocalStorage
@@ -76,8 +77,8 @@ def get_relay_auth_headers(token: str | None = Depends(oauth2_scheme)) -> dict[s
 
 def _normalize_username(username: str) -> str:
     clean_username = username.strip().lower()
-    if not clean_username:
-        raise HTTPException(status_code=400, detail="O nome de usuário não pode estar vazio.")
+    if not is_valid_username(clean_username):
+        raise HTTPException(status_code=422, detail="Nome de usuário inválido.")
     return clean_username
 
 
@@ -147,6 +148,8 @@ async def perform_local_login(username: str, password: str) -> dict:
     3. Autentica no Servidor Relé usando `relay_login_secret` e conecta ao WebSocket.
     """
     clean_username = _normalize_username(username)
+    if len(password) > MAX_PASSWORD_LENGTH:
+        raise HTTPException(status_code=422, detail="Senha acima do tamanho máximo permitido.")
 
     stored_identity = LocalStorage(clean_username).get_my_identity()
     kdf_salt = (

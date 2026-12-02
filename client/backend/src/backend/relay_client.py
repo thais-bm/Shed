@@ -6,6 +6,7 @@ import websockets
 from fastapi import HTTPException
 
 from .audit import SecurityAuditor
+from .limits import MAX_WEBSOCKET_FRAME_BYTES
 from .session import ReplayError, SecureSession
 from .state import RELAY_HTTP_BASE_URL, RELAY_WS_BASE_URL, state
 from .storage import LocalStorage
@@ -293,6 +294,38 @@ _ENVELOPE_HANDLERS = {
 }
 
 
+async def _handle_offline_delivery(ws, delivery: dict) -> None:
+    message_id = delivery.get("id")
+    envelope = delivery.get("envelope")
+    if (
+        not isinstance(message_id, int)
+        or isinstance(message_id, bool)
+        or message_id <= 0
+        or not isinstance(envelope, dict)
+    ):
+        raise ValueError("Entrega offline inválida.")
+
+    remetente = str(envelope.get("from", "")).strip().lower()
+    handler = _ENVELOPE_HANDLERS.get(envelope.get("type"))
+    if handler is None:
+        SecurityAuditor.log_step(
+            "API",
+            f"Envelope offline de tipo desconhecido ignorado: {envelope.get('type')}",
+        )
+    else:
+        await handler(ws, remetente, envelope)
+
+    await ws.send(
+        json.dumps(
+            {
+                "type": "OFFLINE_ACK",
+                "from": state.username,
+                "id": message_id,
+            }
+        )
+    )
+
+
 # =============================================================================
 # Ciclo de Vida da Conexão WebSocket
 # =============================================================================
@@ -312,7 +345,11 @@ async def listen_to_relay() -> None:
 
     try:
         ws_headers = {"Authorization": f"Bearer {state.relay_jwt_token}"}
-        async with websockets.connect(get_relay_ws_url(), additional_headers=ws_headers) as ws:
+        async with websockets.connect(
+            get_relay_ws_url(),
+            additional_headers=ws_headers,
+            max_size=MAX_WEBSOCKET_FRAME_BYTES,
+        ) as ws:
             state.relay_websocket = ws
             SecurityAuditor.log_step("API", f"Conectado ao Relé Central como '{state.username}'")
 
@@ -320,6 +357,10 @@ async def listen_to_relay() -> None:
                 try:
                     envelope = json.loads(raw_message)
                     tipo = envelope.get("type")
+                    if tipo == "OFFLINE_DELIVERY":
+                        await _handle_offline_delivery(ws, envelope)
+                        continue
+
                     remetente = str(envelope.get("from", "")).strip().lower()
 
                     handler = _ENVELOPE_HANDLERS.get(tipo)

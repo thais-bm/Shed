@@ -64,7 +64,7 @@ if ([string]::IsNullOrWhiteSpace($previousJwtSecret) -or
     }
 }
 try {
-    Start-Process powershell -ArgumentList "-NoExit", "-Command", "cd '$root\server'; uv run uvicorn server:app --reload --host 127.0.0.1 --port 8000"
+    Start-Process powershell -ArgumentList "-NoExit", "-Command", "cd '$root\server'; uv run uvicorn server:app --reload --host 127.0.0.1 --port 8000 --ws-max-size 65536"
 } finally {
     if ($null -eq $previousJwtSecret) {
         Remove-Item Env:SHED_JWT_SECRET -ErrorAction SilentlyContinue

@@ -1,11 +1,13 @@
 import json
 import os
 from contextlib import asynccontextmanager
+from typing import Annotated
 
 from fastapi import (
     Depends,
     FastAPI,
     HTTPException,
+    Path,
     Query,
     Request,
     WebSocket,
@@ -27,6 +29,15 @@ from .auth import (
     verify_password,
 )
 from .database import RelayDatabase
+from .limits import (
+    MAX_ENVELOPE_BYTES,
+    MAX_HTTP_BODY_BYTES,
+    MAX_PASSWORD_LENGTH,
+    MAX_WEBSOCKET_FRAME_BYTES,
+    RequestBodyLimitMiddleware,
+    USERNAME_PATTERN,
+    is_valid_username,
+)
 from .schemas import (
     FriendsListResponse,
     LoginRequest,
@@ -57,6 +68,10 @@ def _get_allowed_origins() -> list[str]:
 
 
 app = FastAPI(title="Shed Relay Server", lifespan=lifespan)
+app.add_middleware(
+    RequestBodyLimitMiddleware,
+    max_body_bytes=MAX_HTTP_BODY_BYTES,
+)
 
 app.add_middleware(
     CORSMiddleware,
@@ -65,6 +80,8 @@ app.add_middleware(
     allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "Accept"],
 )
+
+UsernamePath = Annotated[str, Path(min_length=3, max_length=32, pattern=USERNAME_PATTERN)]
 
 connections: dict[str, WebSocket] = {}
 
@@ -148,6 +165,16 @@ def _authenticate_and_issue_token(
     password: str,
     db: RelayDatabase,
 ) -> TokenResponse:
+    if not is_valid_username(username.strip()):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Nome de usuário inválido.",
+        )
+    if len(password) > MAX_PASSWORD_LENGTH:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Senha acima do tamanho máximo permitido.",
+        )
     normalized = username.strip().lower()
     user = db.get_user(normalized)
     password_matches = verify_password(
@@ -201,7 +228,12 @@ async def login_swagger_oauth2(
 # =============================================================================
 @app.get("/users/search", response_model=list[UserPublic], tags=["Amigos & Descoberta"])
 async def search_users(
-    q: str = Query(..., min_length=1, description="Termo de busca pelo username"),
+    q: str = Query(
+        ...,
+        min_length=1,
+        max_length=32,
+        description="Termo de busca pelo username",
+    ),
     current_user: str = Depends(get_current_user),
     db: RelayDatabase = Depends(get_db),
 ) -> list[dict]:
@@ -210,7 +242,7 @@ async def search_users(
 
 @app.get("/users/{target_username}/identity-key", response_model=UserPublic, tags=["Amigos & Descoberta"])
 async def get_user_identity_key(
-    target_username: str,
+    target_username: UsernamePath,
     current_user: str = Depends(get_current_user),
     db: RelayDatabase = Depends(get_db),
 ) -> dict:
@@ -241,7 +273,7 @@ async def list_friends(
 
 @app.post("/friends/request/{target_username}", tags=["Amigos & Descoberta"])
 async def send_friend_request(
-    target_username: str,
+    target_username: UsernamePath,
     current_user: str = Depends(get_current_user),
     db: RelayDatabase = Depends(get_db),
 ) -> dict[str, str]:
@@ -265,7 +297,7 @@ async def send_friend_request(
 
 @app.post("/friends/accept/{requester_username}", tags=["Amigos & Descoberta"])
 async def accept_friend_request(
-    requester_username: str,
+    requester_username: UsernamePath,
     current_user: str = Depends(get_current_user),
     db: RelayDatabase = Depends(get_db),
 ) -> dict[str, str]:
@@ -293,7 +325,7 @@ async def accept_friend_request(
 
 @app.post("/friends/reject/{requester_username}", tags=["Amigos & Descoberta"])
 async def reject_friend_request(
-    requester_username: str,
+    requester_username: UsernamePath,
     current_user: str = Depends(get_current_user),
     db: RelayDatabase = Depends(get_db),
 ) -> dict[str, str]:
@@ -320,7 +352,7 @@ async def reject_friend_request(
 
 @app.delete("/friends/{friend_username}", tags=["Amigos & Descoberta"])
 async def remove_friend(
-    friend_username: str,
+    friend_username: UsernamePath,
     current_user: str = Depends(get_current_user),
     db: RelayDatabase = Depends(get_db),
 ) -> dict[str, str]:
@@ -347,6 +379,10 @@ async def relay(
     token: str | None = Query(default=None),
     db: RelayDatabase = Depends(get_db),
 ) -> None:
+    if not is_valid_username(username.strip()):
+        await websocket.accept()
+        await websocket.close(code=1008, reason="Nome de usuário inválido")
+        return
     username = username.strip().lower()
 
     # Prioriza token no cabeçalho Authorization: Bearer (evita expor JWT em URLs e logs de acesso)
@@ -377,32 +413,89 @@ async def relay(
     connections[username] = websocket
     RelayAuditor.log_step("WS", f"Túnel WebSocket aberto para '{username}' (ONLINE).")
 
-    # Entrega imediatamente mensagens que chegaram enquanto o usuário estava offline
-    pending_messages = db.pop_offline_messages(username)
-    if pending_messages:
-        RelayAuditor.log_step(
-            "OFFLINE",
-            f"Descarregando fila Store-and-Forward para '{username}'!",
-            f"Total de pacotes cifrados retidos entregues agora: {len(pending_messages)}",
-        )
-        for pending_envelope in pending_messages:
-            await websocket.send_text(pending_envelope)
-
     try:
+        pending_messages = db.get_pending_offline_messages(username)
+        if pending_messages:
+            RelayAuditor.log_step(
+                "OFFLINE",
+                f"Entregando fila Store-and-Forward para '{username}'.",
+                f"Total de pacotes cifrados pendentes: {len(pending_messages)}",
+            )
+            for pending_message in pending_messages:
+                await websocket.send_text(
+                    json.dumps(
+                        {
+                            "type": "OFFLINE_DELIVERY",
+                            "from": "relay",
+                            "id": pending_message["id"],
+                            "envelope": json.loads(pending_message["envelope_json"]),
+                        }
+                    )
+                )
+
         while True:
-            raw_message = await websocket.receive_text()
+            websocket_message = await websocket.receive()
+            if websocket_message["type"] == "websocket.disconnect":
+                raise WebSocketDisconnect(
+                    websocket_message.get("code", 1000),
+                    websocket_message.get("reason"),
+                )
+            raw_message = websocket_message.get("text")
+            if not isinstance(raw_message, str):
+                await websocket.close(code=1003, reason="Envie envelopes como texto JSON")
+                return
+
+            message_bytes = len(raw_message.encode("utf-8"))
+            if message_bytes > MAX_WEBSOCKET_FRAME_BYTES:
+                await websocket.close(code=1009, reason="Mensagem WebSocket acima do limite")
+                return
+            if message_bytes > MAX_ENVELOPE_BYTES:
+                await websocket.close(code=1009, reason="Envelope acima do limite")
+                return
             envelope = json.loads(raw_message)
 
-            if str(envelope.get("from", "")).strip().lower() != username:
+            if not isinstance(envelope, dict):
+                await websocket.close(code=1008, reason="Envelope inválido")
+                return
+
+            if str(envelope.get("type", "")).upper() == "OFFLINE_ACK":
+                if str(envelope.get("from", "")).strip().lower() != username:
+                    await websocket.close(code=1008, reason="Remetente inválido")
+                    return
+                message_id = envelope.get("id")
+                if not isinstance(message_id, int) or isinstance(message_id, bool) or message_id <= 0:
+                    await websocket.close(code=1008, reason="ACK inválido")
+                    return
+                if db.acknowledge_offline_message(username, message_id):
+                    RelayAuditor.log_step(
+                        "OFFLINE",
+                        f"Entrega da mensagem offline {message_id} confirmada por '{username}'.",
+                    )
+                continue
+
+            sender = envelope.get("from")
+            if (
+                not is_valid_username(sender.strip() if isinstance(sender, str) else sender)
+                or sender.strip().lower() != username
+            ):
                 await websocket.close(code=1008, reason="Remetente inválido")
                 return
 
             recipient = envelope.get("to")
-            if not isinstance(recipient, str) or not recipient.strip():
+            if not is_valid_username(recipient.strip() if isinstance(recipient, str) else recipient):
                 await websocket.close(code=1008, reason="Destinatário ausente")
                 return
 
             recipient = recipient.strip().lower()
+            envelope_type_value = envelope.get("type")
+            if (
+                not isinstance(envelope_type_value, str)
+                or not envelope_type_value
+                or len(envelope_type_value) > 32
+                or not envelope_type_value.replace("_", "").isalnum()
+            ):
+                await websocket.close(code=1008, reason="Tipo de envelope inválido")
+                return
 
             # Roteamento Friends-Only: usuários autenticados só podem enviar envelopes para amigos aceitos
             if not db.are_friends(username, recipient):
@@ -431,12 +524,27 @@ async def relay(
             else:
                 # Store-and-Forward: guarda o envelope cifrado para quando o destinatário conectar
                 RelayAuditor.log_envelope_in_transit(envelope, delivered_online=False)
-                db.save_offline_message(
+                if not db.save_offline_message(
                     recipient=recipient,
                     sender=username,
                     envelope_json=raw_message,
                     envelope_type=envelope_type,
-                )
+                ):
+                    await websocket.send_text(
+                        json.dumps(
+                            {
+                                "type": "ERROR",
+                                "from": "relay",
+                                "to": username,
+                                "code": "OFFLINE_QUEUE_FULL",
+                                "reason": (
+                                    f"A fila offline de '{recipient}' está cheia. "
+                                    "A nova mensagem não foi armazenada."
+                                ),
+                            }
+                        )
+                    )
+                    continue
                 await websocket.send_text(
                     json.dumps(
                         {
@@ -462,4 +570,9 @@ async def relay(
 def main() -> None:
     import uvicorn
 
-    uvicorn.run("server:app", host="127.0.0.1", port=8000)
+    uvicorn.run(
+        "server:app",
+        host="127.0.0.1",
+        port=8000,
+        ws_max_size=MAX_WEBSOCKET_FRAME_BYTES,
+    )

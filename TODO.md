@@ -6,7 +6,7 @@ Este arquivo registra os controles existentes e o backlog necessário para eleva
 
 ## 📊 Estado do Projeto
 
-Há controles importantes implementados, mas a aplicação ainda **não deve ser considerada pronta para produção**. A presença de E2EE não substitui controles de configuração, autorização, disponibilidade, proteção de dados locais, gestão de chaves e operação segura. As tarefas abaixo permanecem abertas até terem implementação, testes e documentação de implantação.
+Há controles importantes implementados, mas a aplicação ainda **não deve ser considerada pronta para produção**. A presença de E2EE não substitui controles de configuração, autorização, disponibilidade, proteção de dados locais, gestão de chaves e operação segura. Itens sem marcação permanecem pendentes; itens marcados `[x]` representam controles implementados, sujeitos à verificação de testes e documentação de implantação.
 
 ---
 
@@ -108,11 +108,11 @@ Cada item indica o pilar atendido e um teste de aceite curto, que pode virar evi
 
 ## P1: Disponibilidade
 
-- [ ] **Limites de tamanho e formato** (Disponibilidade)
-  - Tamanho máximo de mensagem HTTP, frame WebSocket, envelope e username; rejeitar entrada inválida antes de qualquer processamento caro.
+- [x] **Limites de tamanho e formato** (Disponibilidade)
+  - Corpos HTTP até 256 KiB, mensagens WebSocket até 64 KiB, envelopes até 32 KiB e usernames ASCII de 3 a 32 caracteres; texto de chat limitado a 2500 bytes UTF-8.
   - Aceite: payload acima do limite é recusado sem derrubar o servidor.
-- [ ] **Fila offline limitada** (Disponibilidade, Integridade)
-  - TTL, limite por usuário, descarte definido; só apagar a mensagem após confirmação de entrega (ACK).
+- [x] **Fila offline limitada** (Disponibilidade, Integridade)
+  - TTL de 24 horas, limite de 50 mensagens por destinatário e recusa de novas mensagens quando a fila estiver cheia; só apagar após confirmação de entrega (ACK).
   - Aceite: fila cheia recusa ou descarta conforme a política; mensagem expirada some; sem ACK, a mensagem permanece.
 - [ ] **Transporte e execução seguros** (Confidencialidade, Disponibilidade)
   - TLS/WSS no relé; JWT fora da query string do WebSocket; sem `--reload` nem documentação pública fora de desenvolvimento; API local só em loopback.

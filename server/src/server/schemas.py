@@ -1,15 +1,32 @@
 from pydantic import BaseModel, Field
 
+from .limits import (
+    MAX_PASSWORD_LENGTH,
+    MAX_USERNAME_LENGTH,
+    MIN_USERNAME_LENGTH,
+    USERNAME_PATTERN,
+)
+
 
 class RegisterRequest(BaseModel):
-    username: str = Field(..., min_length=3, max_length=32, pattern=r"^[a-zA-Z0-9_.-]+$")
-    password: str = Field(..., min_length=6, max_length=128)
-    public_identity_key: str | None = None
+    username: str = Field(
+        ...,
+        min_length=MIN_USERNAME_LENGTH,
+        max_length=MAX_USERNAME_LENGTH,
+        pattern=USERNAME_PATTERN,
+    )
+    password: str = Field(..., min_length=6, max_length=MAX_PASSWORD_LENGTH)
+    public_identity_key: str | None = Field(default=None, max_length=4096)
 
 
 class LoginRequest(BaseModel):
-    username: str
-    password: str
+    username: str = Field(
+        ...,
+        min_length=MIN_USERNAME_LENGTH,
+        max_length=MAX_USERNAME_LENGTH,
+        pattern=USERNAME_PATTERN,
+    )
+    password: str = Field(..., max_length=MAX_PASSWORD_LENGTH)
 
 
 class TokenResponse(BaseModel):
