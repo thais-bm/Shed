@@ -2,6 +2,9 @@ import os
 import sqlite3
 from pathlib import Path
 
+OFFLINE_MESSAGE_TTL_SECONDS = 24 * 60 * 60
+MAX_OFFLINE_MESSAGES_PER_USER = 50
+
 
 class RelayDatabase:
     """
@@ -80,6 +83,12 @@ class RelayDatabase:
                     envelope_json TEXT NOT NULL,
                     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
                 )
+                """
+            )
+            cursor.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_offline_messages_recipient_created
+                ON offline_messages (recipient_username, created_at)
                 """
             )
             conn.commit()
@@ -320,11 +329,41 @@ class RelayDatabase:
     # -------------------------------------------------------------------------
     # Fila de Mensagens Offline (Store-and-Forward)
     # -------------------------------------------------------------------------
-    def save_offline_message(self, recipient: str, sender: str, envelope_json: str, envelope_type: str = "") -> None:
+    @staticmethod
+    def _delete_expired_offline_messages(
+        cursor: sqlite3.Cursor,
+        recipient: str | None = None,
+    ) -> None:
+        ttl_modifier = f"-{OFFLINE_MESSAGE_TTL_SECONDS} seconds"
+        if recipient is None:
+            cursor.execute(
+                "DELETE FROM offline_messages WHERE created_at <= datetime('now', ?)",
+                (ttl_modifier,),
+            )
+        else:
+            cursor.execute(
+                """
+                DELETE FROM offline_messages
+                WHERE recipient_username = ?
+                  AND created_at <= datetime('now', ?)
+                """,
+                (recipient, ttl_modifier),
+            )
+
+    def save_offline_message(
+        self,
+        recipient: str,
+        sender: str,
+        envelope_json: str,
+        envelope_type: str = "",
+    ) -> bool:
         recipient = recipient.strip().lower()
         sender = sender.strip().lower()
         with self._connect() as conn:
             cursor = conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
+            self._delete_expired_offline_messages(cursor, recipient)
+
             # Se for pacote de handshake, substitui eventual handshake anterior pendente do mesmo remetente
             # para evitar que o destinatário receba múltiplos KEY_EXCHANGE_INIT ao ficar online
             if envelope_type in ("KEY_EXCHANGE_INIT", "KEY_EXCHANGE_REPLY"):
@@ -337,6 +376,14 @@ class RelayDatabase:
                     """,
                     (recipient, sender, envelope_type),
                 )
+
+            cursor.execute(
+                "SELECT COUNT(*) FROM offline_messages WHERE recipient_username = ?",
+                (recipient,),
+            )
+            if cursor.fetchone()[0] >= MAX_OFFLINE_MESSAGES_PER_USER:
+                return False
+
             cursor.execute(
                 """
                 INSERT INTO offline_messages (recipient_username, sender_username, envelope_json)
@@ -345,11 +392,13 @@ class RelayDatabase:
                 (recipient, sender, envelope_json),
             )
             conn.commit()
+            return True
 
-    def pop_offline_messages(self, recipient: str) -> list[str]:
+    def get_pending_offline_messages(self, recipient: str) -> list[dict]:
         recipient = recipient.strip().lower()
         with self._connect() as conn:
             cursor = conn.cursor()
+            self._delete_expired_offline_messages(cursor, recipient)
             cursor.execute(
                 """
                 SELECT id, envelope_json
@@ -359,15 +408,18 @@ class RelayDatabase:
                 """,
                 (recipient,),
             )
-            rows = cursor.fetchall()
-            if rows:
-                ids = [row["id"] for row in rows]
-                placeholders = ",".join("?" for _ in ids)
-                cursor.execute(
-                    f"DELETE FROM offline_messages WHERE id IN ({placeholders})",
-                    ids,
-                )
-                conn.commit()
-            return [row["envelope_json"] for row in rows]
+            return [dict(row) for row in cursor.fetchall()]
+
+    def acknowledge_offline_message(self, recipient: str, message_id: int) -> bool:
+        recipient = recipient.strip().lower()
+        with self._connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "DELETE FROM offline_messages WHERE id = ? AND recipient_username = ?",
+                (message_id, recipient),
+            )
+            deleted = cursor.rowcount > 0
+            conn.commit()
+            return deleted
 
 

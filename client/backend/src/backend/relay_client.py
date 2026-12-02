@@ -282,6 +282,38 @@ _ENVELOPE_HANDLERS = {
 }
 
 
+async def _handle_offline_delivery(ws, delivery: dict) -> None:
+    message_id = delivery.get("id")
+    envelope = delivery.get("envelope")
+    if (
+        not isinstance(message_id, int)
+        or isinstance(message_id, bool)
+        or message_id <= 0
+        or not isinstance(envelope, dict)
+    ):
+        raise ValueError("Entrega offline inválida.")
+
+    remetente = str(envelope.get("from", "")).strip().lower()
+    handler = _ENVELOPE_HANDLERS.get(envelope.get("type"))
+    if handler is None:
+        SecurityAuditor.log_step(
+            "API",
+            f"Envelope offline de tipo desconhecido ignorado: {envelope.get('type')}",
+        )
+    else:
+        await handler(ws, remetente, envelope)
+
+    await ws.send(
+        json.dumps(
+            {
+                "type": "OFFLINE_ACK",
+                "from": state.username,
+                "id": message_id,
+            }
+        )
+    )
+
+
 # =============================================================================
 # Ciclo de Vida da Conexão WebSocket
 # =============================================================================
@@ -308,6 +340,10 @@ async def listen_to_relay() -> None:
                 try:
                     envelope = json.loads(raw_message)
                     tipo = envelope.get("type")
+                    if tipo == "OFFLINE_DELIVERY":
+                        await _handle_offline_delivery(ws, envelope)
+                        continue
+
                     remetente = str(envelope.get("from", "")).strip().lower()
 
                     handler = _ENVELOPE_HANDLERS.get(tipo)

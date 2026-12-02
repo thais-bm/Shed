@@ -352,21 +352,48 @@ async def relay(
     connections[username] = websocket
     RelayAuditor.log_step("WS", f"Túnel WebSocket aberto para '{username}' (ONLINE).")
 
-    # Entrega imediatamente mensagens que chegaram enquanto o usuário estava offline
-    pending_messages = db.pop_offline_messages(username)
-    if pending_messages:
-        RelayAuditor.log_step(
-            "OFFLINE",
-            f"Descarregando fila Store-and-Forward para '{username}'!",
-            f"Total de pacotes cifrados retidos entregues agora: {len(pending_messages)}",
-        )
-        for pending_envelope in pending_messages:
-            await websocket.send_text(pending_envelope)
-
     try:
+        pending_messages = db.get_pending_offline_messages(username)
+        if pending_messages:
+            RelayAuditor.log_step(
+                "OFFLINE",
+                f"Entregando fila Store-and-Forward para '{username}'.",
+                f"Total de pacotes cifrados pendentes: {len(pending_messages)}",
+            )
+            for pending_message in pending_messages:
+                await websocket.send_text(
+                    json.dumps(
+                        {
+                            "type": "OFFLINE_DELIVERY",
+                            "from": "relay",
+                            "id": pending_message["id"],
+                            "envelope": json.loads(pending_message["envelope_json"]),
+                        }
+                    )
+                )
+
         while True:
             raw_message = await websocket.receive_text()
             envelope = json.loads(raw_message)
+
+            if not isinstance(envelope, dict):
+                await websocket.close(code=1008, reason="Envelope inválido")
+                return
+
+            if str(envelope.get("type", "")).upper() == "OFFLINE_ACK":
+                if str(envelope.get("from", "")).strip().lower() != username:
+                    await websocket.close(code=1008, reason="Remetente inválido")
+                    return
+                message_id = envelope.get("id")
+                if not isinstance(message_id, int) or isinstance(message_id, bool) or message_id <= 0:
+                    await websocket.close(code=1008, reason="ACK inválido")
+                    return
+                if db.acknowledge_offline_message(username, message_id):
+                    RelayAuditor.log_step(
+                        "OFFLINE",
+                        f"Entrega da mensagem offline {message_id} confirmada por '{username}'.",
+                    )
+                continue
 
             if str(envelope.get("from", "")).strip().lower() != username:
                 await websocket.close(code=1008, reason="Remetente inválido")
@@ -406,12 +433,27 @@ async def relay(
             else:
                 # Store-and-Forward: guarda o envelope cifrado para quando o destinatário conectar
                 RelayAuditor.log_envelope_in_transit(envelope, delivered_online=False)
-                db.save_offline_message(
+                if not db.save_offline_message(
                     recipient=recipient,
                     sender=username,
                     envelope_json=raw_message,
                     envelope_type=envelope_type,
-                )
+                ):
+                    await websocket.send_text(
+                        json.dumps(
+                            {
+                                "type": "ERROR",
+                                "from": "relay",
+                                "to": username,
+                                "code": "OFFLINE_QUEUE_FULL",
+                                "reason": (
+                                    f"A fila offline de '{recipient}' está cheia. "
+                                    "A nova mensagem não foi armazenada."
+                                ),
+                            }
+                        )
+                    )
+                    continue
                 await websocket.send_text(
                     json.dumps(
                         {

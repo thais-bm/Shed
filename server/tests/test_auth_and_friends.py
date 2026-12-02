@@ -7,6 +7,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from server import app, get_db
 import server
+import server.database as database_module
 from server.auth import AuthenticationRateLimiter, INSECURE_DEVELOPMENT_SECRET
 from server.database import RelayDatabase
 
@@ -240,10 +241,27 @@ def test_websocket_auth_and_offline_queue(client: TestClient, monkeypatch, tmp_p
     with client.websocket_connect(f"/ws/alice?token={alice_token}") as ws_alice:
         ws_alice.send_text(json.dumps(envelope))
 
-    # 5. Bob conecta mais tarde com seu JWT e recebe a mensagem offline imediatamente
+    # 5. Bob recebe a mensagem offline sem removê-la antes do ACK
     with client.websocket_connect(f"/ws/bob?token={bob_token}") as ws_bob:
-        received = json.loads(ws_bob.receive_text())
-        assert received == envelope
+        delivery = json.loads(ws_bob.receive_text())
+        assert delivery["type"] == "OFFLINE_DELIVERY"
+        assert delivery["envelope"] == envelope
+
+        db = RelayDatabase(tmp_path / "test_relay.db")
+        pending = db.get_pending_offline_messages("bob")
+        assert len(pending) == 1
+        assert pending[0]["envelope_json"] == json.dumps(envelope)
+
+        ws_bob.send_text(
+            json.dumps(
+                {
+                    "type": "OFFLINE_ACK",
+                    "from": "bob",
+                    "id": delivery["id"],
+                }
+            )
+        )
+        assert db.get_pending_offline_messages("bob") == []
 
     # 6. Um novo handshake deve ser aceito após o anterior, para permitir novas sessões ECDH
     with (
@@ -272,3 +290,65 @@ def test_websocket_auth_and_offline_queue(client: TestClient, monkeypatch, tmp_p
         ws_alice.send_text(json.dumps(new_init))
         ws_alice.send_text(json.dumps({**envelope, "payload": "marker"}))
         assert json.loads(ws_bob.receive_text()) == new_init
+
+
+def test_offline_queue_limit_expiration_and_ack(tmp_path, monkeypatch):
+    monkeypatch.setattr(database_module, "MAX_OFFLINE_MESSAGES_PER_USER", 2)
+    monkeypatch.setattr(database_module, "OFFLINE_MESSAGE_TTL_SECONDS", 60)
+    db = RelayDatabase(tmp_path / "offline_queue.db")
+
+    assert db.save_offline_message("bob", "alice", '{"type":"CHAT_MESSAGE"}')
+    assert db.save_offline_message("bob", "carol", '{"type":"CHAT_MESSAGE"}')
+    assert not db.save_offline_message("bob", "dave", '{"type":"CHAT_MESSAGE"}')
+
+    pending = db.get_pending_offline_messages("bob")
+    assert len(pending) == 2
+    assert db.get_pending_offline_messages("bob") == pending
+    assert not db.acknowledge_offline_message("alice", pending[0]["id"])
+    assert db.get_pending_offline_messages("bob") == pending
+
+    assert db.acknowledge_offline_message("bob", pending[0]["id"])
+    assert db.save_offline_message("bob", "dave", '{"type":"CHAT_MESSAGE"}')
+
+    with db._connect() as conn:
+        conn.execute(
+            """
+            UPDATE offline_messages
+            SET created_at = datetime('now', '-61 seconds')
+            WHERE recipient_username = ?
+            """,
+            ("bob",),
+        )
+    assert db.get_pending_offline_messages("bob") == []
+
+
+def test_websocket_refuses_new_offline_message_when_queue_is_full(client, monkeypatch):
+    monkeypatch.setattr(database_module, "MAX_OFFLINE_MESSAGES_PER_USER", 1)
+
+    alice_token = client.post(
+        "/auth/register",
+        json={"username": "alice", "password": "password123"},
+    ).json()["access_token"]
+    bob_token = client.post(
+        "/auth/register",
+        json={"username": "bob", "password": "password123"},
+    ).json()["access_token"]
+    client.post("/friends/request/bob", headers={"Authorization": f"Bearer {alice_token}"})
+    client.post("/friends/accept/alice", headers={"Authorization": f"Bearer {bob_token}"})
+
+    first_message = {
+        "type": "CHAT_MESSAGE",
+        "from": "alice",
+        "to": "bob",
+        "payload": "first",
+    }
+    second_message = {**first_message, "payload": "second"}
+    with client.websocket_connect(f"/ws/alice?token={alice_token}") as ws_alice:
+        ws_alice.send_text(json.dumps(first_message))
+        queued = json.loads(ws_alice.receive_text())
+        assert queued["type"] == "OFFLINE_QUEUED"
+
+        ws_alice.send_text(json.dumps(second_message))
+        rejected = json.loads(ws_alice.receive_text())
+        assert rejected["type"] == "ERROR"
+        assert rejected["code"] == "OFFLINE_QUEUE_FULL"

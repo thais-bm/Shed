@@ -226,3 +226,52 @@ def test_novo_handshake_substitui_sessao_ativa(tmp_path, monkeypatch):
         state.clear_sessions()
         new_alice_session.close()
         old_alice_session.close()
+
+
+def test_offline_delivery_sends_ack_after_handler(monkeypatch):
+    class AckWebSocket:
+        def __init__(self) -> None:
+            self.sent_messages: list[dict] = []
+
+        async def send(self, raw_json: str) -> None:
+            self.sent_messages.append(json.loads(raw_json))
+
+    handled = []
+
+    async def handle_message(ws, sender, envelope):
+        handled.append((sender, envelope))
+
+    websocket = AckWebSocket()
+    monkeypatch.setattr(state, "username", "bob")
+    monkeypatch.setattr(relay_client, "_ENVELOPE_HANDLERS", {"CHAT_MESSAGE": handle_message})
+
+    asyncio.run(
+        relay_client._handle_offline_delivery(
+            websocket,
+            {
+                "type": "OFFLINE_DELIVERY",
+                "id": 42,
+                "envelope": {
+                    "type": "CHAT_MESSAGE",
+                    "from": "alice",
+                    "to": "bob",
+                    "payload": "ciphertext",
+                },
+            },
+        )
+    )
+
+    assert handled == [
+        (
+            "alice",
+            {
+                "type": "CHAT_MESSAGE",
+                "from": "alice",
+                "to": "bob",
+                "payload": "ciphertext",
+            },
+        )
+    ]
+    assert websocket.sent_messages == [
+        {"type": "OFFLINE_ACK", "from": "bob", "id": 42}
+    ]
