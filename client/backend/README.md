@@ -1,6 +1,8 @@
 ## API local
 
-O backend local mantém a chave privada de identidade cifrada, realiza o handshake ECDH assinado com ECDSA, cifra e decifra mensagens com Serpent + HMAC e salva o histórico no SQLite em `data/<usuario>_history.db`.
+O backend local deriva `local_storage_key` e `relay_login_secret` via Split-Key (**Argon2id** com sal aleatório de 16 bytes + `HKDF-SHA256`), mantém a chave privada de identidade ECDSA cifrada no SQLite em `data/<usuario>_history.db`, realiza o handshake ECDH obrigatoriamente assinado com ECDSA (com fixação TOFU e Safety Number estável), cifra e decifra mensagens com **Serpent-256 CBC + HMAC-SHA256 (Encrypt-then-MAC)** com chaves por época e direção e proteção anti-replay em janela deslizante de 64 sequências.
+
+Todas as rotas protegidas (`/auth/logout`, `/users/*`, `/friends/*`, `/chat/*`) exigem o cabeçalho `Authorization: Bearer <token>` vinculado ao usuário ativo (`401` sem token, `403` para token de outro usuário). As chaves de sessão e os contadores anti-replay ficam apenas em memória (*Forward Secrecy por sessão*).
 
 Na pasta `client/backend`, sincronize as dependências:
 

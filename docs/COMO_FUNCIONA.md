@@ -56,15 +56,16 @@ flowchart LR
 
 | Chave | Algoritmo | Tamanho | Onde nasce | Onde fica | O relé vê? |
 |---|---|---|---|---|---|
-| `local_storage_key` | HKDF-SHA256 da senha | 256 bits | API Local (login/cadastro) | Só na **memória** | ❌ Nunca |
-| `relay_login_secret` | HKDF-SHA256 da senha | 256 bits | API Local | Enviada ao relé; lá fica só o **hash Argon2** | ⚠️ Só no login (e só o hash fica guardado) |
+| `local_storage_key` | Argon2id (sal aleatório 16 B) + HKDF-SHA256 | 256 bits | API Local (login/cadastro) | Só na **memória** | ❌ Nunca |
+| `relay_login_secret` | Argon2id (sal aleatório 16 B) + HKDF-SHA256 | 256 bits | API Local | Enviada ao relé; lá fica só o **hash Argon2id** | ⚠️ Só no login (e só o hash fica guardado) |
 | Identidade privada | ECDSA SECP384R1 | 384 bits | API Local (cadastro) | SQLite local, **cifrada** com `local_storage_key` | ❌ Nunca |
 | Identidade pública | ECDSA SECP384R1 | 384 bits | API Local | SQLite local + **relé** | ✅ Sim (é pública) |
 | Efêmera privada | ECDH SECP384R1 | 384 bits | API Local (a cada handshake) | Memória; descartada após derivar a chave de sessão | ❌ Nunca |
 | Efêmera pública | ECDH SECP384R1 | 384 bits | API Local | Trafega no handshake (assinada) | ✅ Sim (é pública) |
 | Chave de sessão | HKDF-SHA256 do segredo ECDH | 256 bits | **Calculada** nos dois lados | Só na memória; descartada ao encerrar a sessão | ❌ Nunca |
-| `enc_key` | HKDF-SHA256 da chave de sessão | 256 bits | Calculada nos dois lados | Memória | ❌ Nunca |
-| `mac_key` | HKDF-SHA256 da chave de sessão | 256 bits | Calculada nos dois lados | Memória | ❌ Nunca |
+| `epoch_key` | HKDF-SHA256 da chave de sessão (por época e direção) | 256 bits | Calculada nos dois lados | Memória | ❌ Nunca |
+| `enc_key` | HKDF-SHA256 da `epoch_key` | 256 bits | Calculada nos dois lados | Memória | ❌ Nunca |
+| `mac_key` | HKDF-SHA256 da `epoch_key` | 256 bits | Calculada nos dois lados | Memória | ❌ Nunca |
 
 ---
 
@@ -114,15 +115,16 @@ $$T(i) = \text{HMAC}\big(PRK,\; T(i-1) \,\|\, \text{info} \,\|\, i\big),\qquad \
 
 O parâmetro `info` é um **rótulo de contexto**: chaves derivadas com `info` diferentes são independentes entre si.
 
-**Os 3 usos do HKDF no Shed:**
+**Os usos do HKDF no Shed:**
 
 | Uso | `salt` | `info` | Saída | Resultado |
 |---|---|---|---|---|
-| Split-Key da senha | nome do usuário | `shed-master-password-split` | 64 bytes | 32 B → `local_storage_key`, 32 B → `relay_login_secret` |
+| Split-Key (após Argon2id) | `kdf_salt` (16 B aleatórios por usuário) | `shed-local-storage-key` / `shed-relay-login-secret` | 32 B + 32 B | `local_storage_key` e `relay_login_secret` |
 | Chave de sessão | nenhum | `shed-session-key` | 32 bytes | Chave de sessão |
+| Rotação por época e direção | `época` (8 B big-endian) | `serpent-key-rotation-v1:<remetente>-><destinatário>` | 32 bytes | `epoch_key` direcional |
 | Chaves filhas | nenhum | `shed-enc-mac` | 64 bytes | 32 B → `enc_key`, 32 B → `mac_key` |
 
-> ⚠️ O HKDF é **rápido de propósito**. Ele separa chaves, mas **não protege senhas fracas contra tentativa e erro**; para isso se usam KDFs lentos (Argon2, scrypt). No Shed, o **relé** guarda o hash **Argon2id** do `relay_login_secret`; já a `local_storage_key` depende da força da senha do usuário. Veja [Limitações](#8-limitações-honestas).
+> 💡 O HKDF é **rápido de propósito**: ele serve para derivar e separar chaves independentes, mas não protege senhas sozinho contra força bruta offline. Por isso, no Shed, a senha passa **primeiro** por **Argon2id** no cliente (64 MiB, 3 iterações, 4 lanes, sal aleatório de 16 B por conta, com `username` como dado associado) antes de ser dividida pelo HKDF — e o relé ainda aplica **Argon2id** ao `relay_login_secret` recebido.
 
 ### 2.4 Curva elíptica SECP384R1 (NIST P-384)
 
@@ -250,13 +252,14 @@ Há três formas de combinar cifragem e autenticação:
 
 **No Shed:**
 ```
-(1) cifra   = Serpent-CBC(enc_key, IV, texto_com_cabeçalho)     → IV ‖ cifra
-(2) mac     = HMAC-SHA256(mac_key, IV ‖ cifra)                  → 32 bytes
-(3) pacote  = IV ‖ cifra ‖ mac
+(1) aad     = "SKR1" (4 B) ‖ época (8 B big-endian)             → 12 bytes
+(2) cifra   = Serpent-CBC(enc_key, IV, texto_com_cabeçalho)     → IV ‖ cifra
+(3) mac     = HMAC-SHA256(mac_key, aad ‖ IV ‖ cifra)            → 32 bytes
+(4) pacote  = aad ‖ IV ‖ cifra ‖ mac
 ```
-E na recepção: (1) separar os últimos 32 bytes; (2) recalcular o HMAC sobre `IV ‖ cifra`; (3) **comparar**; (4) só então decifrar.
+E na recepção: (1) separar o cabeçalho `SKR1+época` (12 B) e derivar `enc_key`/`mac_key` para aquela época e direção; (2) separar os últimos 32 bytes (MAC); (3) recalcular o HMAC sobre `aad ‖ IV ‖ cifra` e **comparar em tempo constante**; (4) só então decifrar.
 
-Duas chaves distintas (`enc_key` e `mac_key`, derivadas por HKDF) evitam o **reuso de chave** entre cifragem e autenticação.
+Chaves distintas por finalidade (`enc_key` e `mac_key`), por **época de rotação** e por **direção** (`Alice→Bob ≠ Bob→Alice`) evitam reuso de chave e barram reflexão já no HMAC.
 
 ---
 
@@ -272,20 +275,20 @@ sequenceDiagram
     participant DB as SQLite local
     participant R as Relé
     U->>API: usuário + senha (só em memória)
-    API->>API: HKDF(senha, salt=usuário, info=split) = 64 B
+    API->>API: gera kdf_salt (16 B) → Argon2id(senha, kdf_salt) → HKDF
     Note over API: 32 B → local_storage_key (nunca sai)<br/>32 B → relay_login_secret
     API->>API: gera par ECDSA SECP384R1 (identidade)
     API->>API: cifra a chave PRIVADA com local_storage_key
     API->>R: usuário + relay_login_secret + chave PÚBLICA de identidade
     R->>R: Argon2id(relay_login_secret) → guarda só o hash
     R-->>API: token JWT
-    API->>DB: salva identidade (privada cifrada + pública)
-    API->>API: abre o WebSocket com o relé (token JWT)
+    API->>DB: salva identidade (privada cifrada + pública + kdf_salt)
+    API->>API: abre o WebSocket com o relé (Authorization: Bearer JWT)
 ```
 
-**O que o relé guarda:** nome de usuário, hash Argon2id (parâmetros vistos no log: memória 64 MiB, 3 iterações, paralelismo 4) e a chave pública de identidade. **Nunca** a senha nem a `local_storage_key`.
+**O que o relé guarda:** nome de usuário, hash Argon2id do `relay_login_secret` e a chave pública de identidade. **Nunca** a senha nem a `local_storage_key`.
 
-**Login:** repete a derivação (a mesma senha gera as mesmas chaves), desbloqueia a chave privada do SQLite com a `local_storage_key` (se a senha estiver errada, a chave não abre e o login local falha) e autentica no relé com o `relay_login_secret`.
+**Login:** carrega o `kdf_salt` salvo no SQLite local, repete a derivação `Argon2id + HKDF`, desbloqueia a chave privada do SQLite com a `local_storage_key` (se a senha estiver errada, a chave não abre e o login local falha com `401`) e autentica no relé com o `relay_login_secret`.
 
 ### Etapa B – Amizade
 Alice busca `bob` e envia um pedido. O relé guarda o estado `PENDING`; quando Bob aceita, vira `ACCEPTED`. **O relé só roteia mensagens entre amigos aceitos.** Nesta etapa não há criptografia de mensagens, apenas autorização (token JWT).
@@ -308,7 +311,7 @@ sequenceDiagram
     B->>B: verifica assinatura de A com a identidade da Alice
     B->>B: gera par ECDH efêmero (b, B = b·G)
     B->>B: S = b·A  →  HKDF  →  chave de sessão
-    B->>B: HKDF  →  enc_key e mac_key
+    B->>B: KeyRotations (época + direção)  →  enc_key e mac_key
     B->>B: assina B com a identidade ECDSA do Bob
     B->>R: KEY_EXCHANGE_REPLY {B, assinatura}
     R->>A: repassa
@@ -316,7 +319,7 @@ sequenceDiagram
     R-->>A: identidade pública do Bob
     A->>A: TOFU + verifica assinatura de B
     A->>A: S = a·B  →  HKDF  →  mesma chave de sessão
-    A->>A: HKDF  →  enc_key e mac_key
+    A->>A: KeyRotations (época + direção)  →  enc_key e mac_key
     Note over A,B: A chave privada ECDH é descartada; a chave de sessão fica apenas em memória
 ```
 
@@ -343,68 +346,68 @@ Resultado: `54876 13361 45884 59668 58004 19796`. O número permanece igual entr
 ```mermaid
 flowchart TD
     T["Texto: 'Olá Bob'"] --> W["1. Embrulha com cabeçalho anti-replay<br/>{seq, ts, sid, text}"]
-    W --> IV["2. Gera IV aleatório (16 B)"]
-    IV --> E["3. Serpent-CBC com enc_key<br/>→ cifra (múltiplo de 16 B)"]
-    E --> M["4. HMAC-SHA256 com mac_key<br/>sobre IV ‖ cifra → 32 B"]
-    M --> P["5. Pacote = IV ‖ cifra ‖ HMAC"]
+    W --> K["2. Seleciona época atual e direção (Alice→Bob)<br/>→ deriva enc_key e mac_key + AAD (SKR1+época)"]
+    K --> IV["3. Gera IV aleatório (16 B) e cifra Serpent-CBC<br/>→ IV ‖ cifra (múltiplo de 16 B)"]
+    IV --> M["4. HMAC-SHA256 com mac_key<br/>sobre AAD ‖ IV ‖ cifra → 32 B"]
+    M --> P["5. Pacote = AAD (12 B) ‖ IV (16 B) ‖ cifra ‖ HMAC (32 B)"]
     P --> H["6. Converte em hex e envia no envelope<br/>{type: CHAT_MESSAGE, from, to, payload}"]
     H --> R["Relé: roteia sem poder ler"]
 ```
 
 **O cabeçalho anti-replay:** o texto vai embrulhado num JSON como `{"seq": 3, "ts": 1792789545, "sid": "e9606b8a10619d4f", "text": "Olá Bob"}`:
-- `seq`: contador crescente **por direção**. O receptor só aceita `seq` **maior** que o último aceito.
+- `seq`: contador crescente **por direção**. O receptor mantém uma **janela deslizante de 64 sequências** (`ReplayWindow`), aceitando mensagens fora de ordem dentro da janela e rejeitando duplicatas ou sequências antigas fora da janela.
 - `ts`: timestamp (rejeitado se estiver mais de 5 minutos no futuro). Mensagens antigas são aceitas por causa da fila offline.
-- `sid`: identificador do remetente (primeiros 8 bytes do SHA-256 da chave efêmera dele). Impede que um pacote seja **refletido** de volta ao remetente.
+- `sid`: identificador do remetente (primeiros 8 bytes do SHA-256 da chave efêmera dele). Impede que um pacote seja **refletido** de volta ao remetente (em conjunto com as chaves direcionais).
 - Tudo isso fica **dentro** da cifra e do HMAC: o relé não pode ler nem forjar.
 
-**Os contadores são salvos no SQLite** a cada mensagem, então sobrevivem a reinícios do backend.
+**Estado em memória:** os contadores e a janela anti-replay existem **somente em memória** e são reiniciados a cada nova sessão (em coerência com o *Forward Secrecy por sessão*).
 
 ### Etapa F – Recebimento de uma mensagem
 
 ```mermaid
 flowchart TD
-    P["Pacote recebido (hex → bytes)"] --> S["1. Separa: IV ‖ cifra | HMAC (últimos 32 B)"]
-    S --> V{"2. Recalcula HMAC com mac_key<br/>e compara (tempo constante)"}
+    P["Pacote recebido (hex → bytes)"] --> S["1. Separa AAD (SKR1+época, 12 B),<br/>IV ‖ cifra e HMAC (últimos 32 B)"]
+    S --> V{"2. Deriva chaves da época/direção,<br/>recalcula HMAC sobre AAD‖IV‖cifra<br/>e compara (tempo constante)"}
     V -- "diferente" --> X1["❌ Descarta. Nada é decifrado.<br/>Log: FALHA DE INTEGRIDADE"]
     V -- "igual" --> D["3. Decifra Serpent-CBC com enc_key"]
     D --> J["4. Lê o cabeçalho {seq, ts, sid, text}"]
-    J --> C{"5. sid é do meu par?<br/>seq > último aceito?<br/>ts razoável?"}
+    J --> C{"5. sid é do meu par?<br/>seq válido na janela de 64?<br/>ts razoável?"}
     C -- "não" --> X2["❌ Descarta: replay / reflexão / ts inválido"]
-    C -- "sim" --> OK["✅ Aceita: atualiza o contador,<br/>salva no histórico e mostra no chat"]
+    C -- "sim" --> OK["✅ Aceita: atualiza a janela,<br/>salva no histórico e mostra no chat"]
 ```
 
 A ordem importa: **primeiro** a autenticidade (HMAC), **depois** a decifragem, **depois** as regras anti-replay.
 
 ### Etapa G – Mensagem offline (Store-and-Forward)
-Se o destinatário está desconectado, o relé guarda o envelope JSON numa fila (`offline_messages`). O payload de `CHAT_MESSAGE` já está cifrado ponta a ponta; o relé não cifra a fila separadamente, e remetente, destinatário, tipo e horário continuam visíveis. Ao reconectar, o relé descarrega a fila em ordem. Mensagens de uma sessão anterior podem não ser decifráveis depois de um novo handshake.
+Se o destinatário está desconectado, o relé guarda o envelope JSON numa fila limitada (`offline_messages`): **TTL de 24 horas** e **máximo de 50 mensagens por destinatário** (novas mensagens são recusadas com erro `OFFLINE_QUEUE_FULL` se a fila estiver cheia). O payload de `CHAT_MESSAGE` já está cifrado ponta a ponta; o relé não cifra a fila separadamente, e remetente, destinatário, tipo e horário continuam visíveis. Ao reconectar, o relé entrega cada item em `OFFLINE_DELIVERY` e só o remove após receber `OFFLINE_ACK` do destinatário. Mensagens de uma sessão encerrada não podem ser decifradas depois de um novo handshake.
 
 ### Etapa H – Encerrar e reiniciar a sessão
 1. A chave privada efêmera ECDH é descartada imediatamente após derivar a chave de sessão.
-2. A chave de sessão e os contadores anti-replay existem somente em memória; o SQLite não os persiste.
+2. A chave de sessão e os contadores anti-replay existem somente em memória; o SQLite não os persiste (tabelas legadas `established_sessions` são removidas com `VACUUM`).
 3. Ao sair ou reiniciar o backend, as sessões terminam e é necessário um novo handshake. Mensagens antigas ainda pendentes no relé não podem ser decifradas pela nova sessão.
 
 ---
 
 ## 4. Anatomia do pacote que passa pelo relé
 
-Exemplo real (mensagem de 73 bytes com cabeçalho):
+Exemplo real (mensagem de 73 bytes com cabeçalho anti-replay):
 
 ```
-payload (hex) = 256 caracteres = 128 bytes
+payload (hex) = 280 caracteres = 140 bytes
 
- ┌────────────────┬──────────────────────────────┬──────────────────────────────┐
- │  IV            │  Cifra Serpent-CBC           │  HMAC-SHA256                 │
- │  16 bytes      │  80 bytes (5 blocos de 16)   │  32 bytes                    │
- └────────────────┴──────────────────────────────┴──────────────────────────────┘
-   aleatório        cifra do JSON {seq,ts,sid,text}   HMAC(mac_key, IV ‖ cifra)
+ ┌────────────────────┬────────────────┬──────────────────────────────┬──────────────────────────────┐
+ │ AAD (SKR1 + época) │  IV            │  Cifra Serpent-CBC           │  HMAC-SHA256                 │
+ │ 4 B + 8 B = 12 B   │  16 bytes      │  80 bytes (5 blocos de 16)   │  32 bytes                    │
+ └────────────────────┴────────────────┴──────────────────────────────┴──────────────────────────────┘
+   época de rotação     aleatório        cifra do JSON {seq,ts,sid,text}  HMAC(mac_key, AAD‖IV‖cifra)
 ```
 
-- Tamanho total: `16 + N×16 + 32` bytes. Com 73 bytes de texto, a cifra tem 80 bytes (padding até o próximo múltiplo de 16).
-- O relé só vê: **remetente, destinatário, tipo, tamanho** e esse bloco de bytes sem significado. Isso são **metadados** e o tamanho do pacote é o que ele consegue inferir.
+- Tamanho total: `12 + 16 + N×16 + 32` bytes. Com 73 bytes de JSON interno, a cifra tem 80 bytes (padding até o próximo múltiplo de 16), totalizando 140 bytes.
+- O relé só vê: **remetente, destinatário, tipo, época, tamanho** e esse bloco de bytes sem significado. Isso são **metadados** e o tamanho do pacote é o que ele consegue inferir.
 
 O envelope JSON que o relé encaminha:
 ```json
-{"type": "CHAT_MESSAGE", "from": "alice", "to": "bob", "payload": "eb15fc98...(256 hex)"}
+{"type": "CHAT_MESSAGE", "from": "alice", "to": "bob", "payload": "534b5231...(280 hex)"}
 ```
 
 ---
@@ -433,12 +436,14 @@ O envelope JSON que o relé encaminha:
 |---|---|---|---|
 | **Relé curioso** | Lê os pacotes que passam | Cifra Serpent com chave que o relé não tem | Raio-X do relé: `Texto limpo: [ILEGÍVEL]` |
 | **Vazamento do banco do relé** | Rouba `relay.db` | Só há hashes Argon2id e chaves públicas | Log de registro do relé |
-| **Adulteração** | Altera 1 bit do pacote | HMAC-SHA256 (Encrypt-then-MAC) | `tests/test_cyphertext.py` |
-| **MitM no handshake** | Troca as chaves efêmeras | Assinatura ECDSA + TOFU + Safety Number | `tests/test_session.py`, `tests/test_identity_and_split_key.py` |
+| **Adulteração** | Altera 1 bit do pacote (cabeçalho, IV ou cifra) | HMAC-SHA256 (Encrypt-then-MAC sobre `AAD+IV+cifra`) | `tests/test_cyphertext.py`, `tests/test_security_controls.py` |
+| **MitM no handshake** | Troca as chaves efêmeras | Assinatura ECDSA obrigatória + TOFU + Safety Number | `tests/test_session.py`, `tests/test_identity_and_split_key.py` |
 | **Troca de identidade** | Serve outra chave de identidade depois | TOFU bloqueia: o fingerprint não confere | Log `[TOFU] ALERTA MITM` |
-| **Replay** | Reenvia um pacote capturado | `seq` crescente dentro do payload autenticado | `tests/test_replay_protection.py` |
-| **Reflexão** | Devolve o pacote ao remetente | Campo `sid` | `tests/test_replay_protection.py` |
-| **Roubo do arquivo SQLite local** | Copia `alice_history.db` | Chave privada e sessão estão cifradas pela `local_storage_key` | Abrir o SQLite no vídeo |
+| **Replay** | Reenvia um pacote capturado | `seq` + janela deslizante de 64 + `ts` dentro do payload autenticado | `tests/test_replay_protection.py`, `tests/test_relay_protection.py` |
+| **Reflexão** | Devolve o pacote ao remetente | Chaves independentes por direção + campo `sid` | `tests/test_replay_protection.py`, `tests/test_security_controls.py` |
+| **Roubo do arquivo SQLite local** | Copia `alice_history.db` | Chave privada ECDSA cifrada pela `local_storage_key` (Argon2id); chave de sessão não é salva em disco | Abrir o SQLite no vídeo (`local_identity`, ausência de `established_sessions`) |
+| **Força bruta / enumeração** | Múltiplas tentativas de login/registro | Rate limit (`429`, 5 tentativas / 15 min por IP e usuário) + resposta idêntica no login | `server/tests/test_auth_and_friends.py` |
+| **Payload gigante / DoS** | Envia corpos HTTP ou frames WebSocket enormes | Limites de tamanho (`413` HTTP > 256 KiB, `1009` WS > 64 KiB / envelope > 32 KiB) e fila offline limitada (50 msgs / 24h) | `server/tests/test_auth_and_friends.py`, `tests/test_api_communication.py` |
 
 ---
 
@@ -446,31 +451,35 @@ O envelope JSON que o relé encaminha:
 
 | Conceito | Arquivo / função |
 |---|---|
-| Split-Key da senha | [`crypto.py`](../client/backend/src/backend/crypto.py) → `PasswordKeyDeriver.derive_master_keys` |
+| Split-Key da senha (`Argon2id` + `HKDF`) | [`crypto.py`](../client/backend/src/backend/crypto.py) → `PasswordKeyDeriver.derive_master_keys` |
 | Identidade ECDSA, assinar e verificar | [`crypto.py`](../client/backend/src/backend/crypto.py) → `IdentityKeyManager` |
 | ECDH e HKDF da chave de sessão | [`crypto.py`](../client/backend/src/backend/crypto.py) → `ECDHManager.derive_sym_key` |
 | `enc_key` e `mac_key`, Serpent-CBC, HMAC | [`serpent_enc.py`](../client/backend/src/backend/serpent_enc.py) → `SerpentProtocol` |
+| Rotação de chaves por época e direção | [`key_rotations.py`](../client/backend/src/backend/key_rotations.py) → `KeyRotations` |
+| Janela deslizante anti-replay (64 posições) | [`relay_protection.py`](../client/backend/src/backend/relay_protection.py) → `ReplayWindow` |
 | Sessão, Safety Number, cabeçalho anti-replay | [`session.py`](../client/backend/src/backend/session.py) → `SecureSession` |
-| Handshake, TOFU, entrega de mensagens | [`relay_client.py`](../client/backend/src/backend/relay_client.py) |
-| Cofre SQLite (identidade, histórico, TOFU) | [`storage.py`](../client/backend/src/backend/storage.py) |
-| Login, cadastro e Split-Key no fluxo | [`local_auth.py`](../client/backend/src/backend/local_auth.py) |
-| Rotas HTTP da API Local | [`routes.py`](../client/backend/src/backend/routes.py) |
-| Relé: autenticação, amizades, roteamento, fila offline | [`server/src/server/__init__.py`](../server/src/server/__init__.py) e [`database.py`](../server/src/server/database.py) |
-| Logs de auditoria (fingerprints, cabeçalhos) | [`audit.py` (cliente)](../client/backend/src/backend/audit.py) e [`audit.py` (relé)](../server/src/server/audit.py) |
+| Handshake, TOFU, entrega de mensagens e `OFFLINE_ACK` | [`relay_client.py`](../client/backend/src/backend/relay_client.py) |
+| Cofre SQLite (identidade + `kdf_salt`, histórico, TOFU) | [`storage.py`](../client/backend/src/backend/storage.py) |
+| Login, cadastro, Split-Key e validação Bearer (`401`/`403`) | [`local_auth.py`](../client/backend/src/backend/local_auth.py) |
+| Rotas HTTP da API Local e CORS restrito | [`routes.py`](../client/backend/src/backend/routes.py) e [`api.py`](../client/backend/src/backend/api.py) |
+| Limites de tamanho e formato | [`limits.py` (cliente)](../client/backend/src/backend/limits.py) e [`limits.py` (relé)](../server/src/server/limits.py) |
+| Relé: JWT sem padrão, Argon2id, rate limit, amizades e fila offline | [`auth.py`](../server/src/server/auth.py), [`__init__.py`](../server/src/server/__init__.py) e [`database.py`](../server/src/server/database.py) |
+| Logs de auditoria (fingerprints, cabeçalhos, sem segredos) | [`audit.py` (cliente)](../client/backend/src/backend/audit.py) e [`audit.py` (relé)](../server/src/server/audit.py) |
 
 ---
 
 ## 8. Limitações honestas
 
-- **Sem forward secrecy contínuo (*ratchet*):** a chave da sessão ativa permanece em memória; se ela vazar, todas as mensagens daquela sessão ficam expostas. O logout ou encerramento do backend descarta a sessão, mas não há rotação por mensagem. Melhoria: *ratchet*.
-- **Anti-replay por sessão:** usa janela deslizante de 64 sequências, mas os contadores não persistem entre sessões. Um novo handshake cria novas chaves; mensagens antigas pendentes não podem ser decifradas.
-- **Split-Key com HKDF:** o HKDF é rápido; a proteção do cofre local depende da **força da senha**. Melhoria: KDF lento (Argon2/scrypt) também no cliente.
-- **Histórico local em texto claro:** as mensagens recebidas e enviadas ficam legíveis no SQLite. Melhoria: cifrar com a `local_storage_key`.
-- **Sem TLS nesta POC** e `CORS` liberado (`*`): adequado para demonstração local, não para produção.
-- **Metadados visíveis ao relé:** quem fala com quem, quando e o tamanho.
-- **TOFU + Safety Number:** a segurança no primeiro contato depende de os usuários conferirem o Safety Number.
-- **Logs de auditoria** exibem o texto decifrado no terminal do cliente (modo demonstração). A rota `/chat/audit-log` não exige autenticação.
-- **Sem conversa entre não-amigos:** decisão de escopo da POC.
+- **Sem forward secrecy contínuo (*ratchet*):** a chave da sessão ativa permanece em memória; se ela vazar, as mensagens daquela sessão ficam expostas (há rotação por época derivada da chave de sessão, mas não *ratchet* por mensagem). O logout ou encerramento do backend descarta a sessão. Melhoria: *Double Ratchet*.
+- **Não-repúdio fora do escopo (decisão explícita — Opção B):** o `HMAC-SHA256` usa chave compartilhada entre os dois participantes, autenticando o canal entre eles, mas não servindo como prova de autoria para terceiros (pois ambos conhecem a chave).
+- **Protocolo customizado sem auditoria independente:** `Serpent-CBC + HMAC-SHA256` foi escolha acadêmica da equipe; em produção seria preferível um AEAD padrão (ex.: AES-GCM ou ChaCha20-Poly1305) e protocolo auditado.
+- **Anti-replay por sessão:** usa janela deslizante de 64 sequências em memória; os contadores não persistem entre sessões. Um novo handshake cria novas chaves e mensagens antigas pendentes não podem ser decifradas.
+- **Histórico local em texto claro:** as mensagens recebidas e enviadas ficam legíveis na tabela `messages` do SQLite local (apenas a chave privada ECDSA fica cifrada). Melhoria (P2): cifrar o histórico com a `local_storage_key`.
+- **Sem TLS/WSS nesta POC (transporte seguro pendente em P1):** os canais HTTP/WebSocket rodam em `127.0.0.1` sem TLS, o relé ainda aceita `?token=` como fallback legado no WebSocket e expõe `/docs`. O `CORS` já está restrito às origens autorizadas.
+- **Metadados visíveis ao relé:** quem fala com quem, grafo de amizades, horários e tamanho dos pacotes. Além disso, a rota `/audit-log` do relé exige JWT, mas ainda retorna o histórico global para qualquer usuário autenticado.
+- **Sem revogação de JWT nem recuperação de conta em outro dispositivo:** os tokens expiram em 24h, mas ainda não há lista de revogação (`jti`), e o `kdf_salt` fica salvo apenas no SQLite local do dispositivo.
+- **TOFU + Safety Number:** a segurança no primeiro contato depende de os usuários conferirem o Safety Number fora de banda.
+- **Sem conversa entre não-amigos:** decisão de escopo da POC (*Friends-Only Routing*).
 
 ---
 
@@ -507,13 +516,13 @@ Usar a mesma chave em duas primitivas diferentes pode criar interações perigos
 Em 32 rodadas: XOR com a chave da rodada → 8 S-boxes de 4 bits em paralelo → transformação linear de difusão. A última rodada termina com um XOR final de chave.
 
 **11. O relé consegue ler as mensagens?**
-Não: ele não tem a chave de sessão. Ele vê apenas IV, cifra, HMAC e metadados.
+Não: ele não tem a chave de sessão. Ele vê apenas cabeçalho (`SKR1+época`), IV, cifra, HMAC e metadados.
 
 **12. E se o relé for malicioso?**
 No primeiro contato ele poderia entregar uma identidade falsa. O **Safety Number** revelaria o ataque se os usuários o conferissem. Depois do primeiro contato, o **TOFU** bloquearia a troca.
 
 **13. O que acontece se um pacote for reenviado?**
-O `seq` já foi usado: o receptor descarta e registra `REPLAY DETECTADO`.
+O `seq` já foi marcado na janela deslizante de 64 posições (ou está antigo fora da janela): o receptor descarta e registra `REPLAY DETECTADO`.
 
 **14. Por que um novo handshake pode acontecer após o login ou reinício?**
 Para manter forward secrecy, a chave privada ECDH é descartada após a derivação e a chave de sessão não é salva em disco. Sessões terminam no logout ou ao reiniciar o backend; mensagens cifradas antigas pendentes não podem ser decifradas pela nova sessão.

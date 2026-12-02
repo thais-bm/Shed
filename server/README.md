@@ -37,6 +37,14 @@ Falhas de login por usuário inexistente ou senha incorreta retornam a mesma
 resposta. O contador é mantido em memória por processo; implantações com vários
 workers devem usar um limitador compartilhado entre processos.
 
+O WebSocket `/ws/{username}` exige JWT válido, priorizando o cabeçalho
+`Authorization: Bearer` (com `?token=` apenas como fallback legado até a conclusão
+do item de transporte seguro em `TODO.md`). A fila offline (*Store-and-Forward*)
+aplica TTL de 24 horas e limite de 50 mensagens por destinatário (retornando
+`OFFLINE_QUEUE_FULL` quando cheia), removendo cada pacote somente após `OFFLINE_ACK`.
+O CORS é restrito às origens configuradas em `SHED_ALLOWED_ORIGINS` (ou às origens
+locais padrão `127.0.0.1`/`localhost` nas portas `5173` e `5174`).
+
 O cliente local deve ser iniciado separadamente, na pasta `client/backend`,
 em outra porta:
 

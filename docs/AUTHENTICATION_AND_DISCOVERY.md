@@ -1,6 +1,8 @@
 # Arquitetura de Autenticação, Descoberta e Gestão de Amigos (Shed)
 
-Este documento descreve a recomendação arquitetural e o modelo de segurança para implementar autenticação, busca de contatos e gerenciamento de amizades no projeto **Shed**, preservando a garantia de Criptografia de Ponta a Ponta (E2EE).
+> **Status:** Arquitetura **implementada** (documento original de design atualizado para refletir o código atual). Para o guia detalhado da criptografia e do estado atual das pendências de segurança, veja [COMO_FUNCIONA.md](COMO_FUNCIONA.md) e [TODO.md](../TODO.md).
+
+Este documento descreve a decisão arquitetural e o modelo de segurança adotados para autenticação, busca de contatos e gerenciamento de amizades no projeto **Shed**, preservando a garantia de Criptografia de Ponta a Ponta (E2EE).
 
 ---
 
@@ -10,7 +12,7 @@ Este documento descreve a recomendação arquitetural e o modelo de segurança p
 
 **Resposta**: **Sim, é seguro e é a abordagem padrão recomendada na indústria** (utilizada por Signal, WhatsApp e Matrix).
 
-Atualmente, o relé do Shed possui uma vulnerabilidade de impersonação: qualquer pessoa pode se conectar em `ws://127.0.0.1:8000/ws/alice` e interceptar ou derrubar a conexão de Alice. Centralizar a autenticação no relé resolve esse problema sem enfraquecer o E2EE, desde que seja respeitada a **separação estrita de responsabilidades**.
+Na versão inicial da POC, o relé permitia conectar em `/ws/{username}` sem autenticação, abrindo risco de impersonação. Centralizar a autenticação no relé (com **Argon2id + JWT** e **Split-Key** no cliente) resolve esse problema sem enfraquecer o E2EE, respeitando a **separação estrita de responsabilidades**.
 
 ---
 
@@ -73,39 +75,40 @@ Ao adicionar CRUD de usuários no servidor central, quatro riscos principais dev
   - *Abordagem Minimalista*: O servidor mantém apenas o registro de usuários e busca por nome; a lista de amigos aprovados é mantida exclusivamente no SQLite local do cliente (`LocalStorage`), enviando solicitações como payloads E2EE cifrados.
 
 ### Risco 4: Usuário Destinatário Desconectado
-* **Ameaça**: Atualmente, se o destinatário não estiver com o WebSocket aberto no momento exato do envio, a mensagem é descartada silenciosamente.
-* **Solução**: O servidor deve armazenar temporariamente o envelope JSON cifrado em uma fila offline até que o usuário autenticado se conecte.
+* **Ameaça**: Se o destinatário não estiver com o WebSocket aberto no momento exato do envio, a mensagem seria descartada silenciosamente.
+* **Solução implementada**: O servidor armazena temporariamente o envelope JSON cifrado em uma fila offline limitada (`offline_messages`: TTL de 24 horas e limite de 50 mensagens por usuário) e só remove cada item após confirmação `OFFLINE_ACK` do destinatário.
 
 ---
 
-## 4. Esquema de Banco de Dados Sugerido para o Servidor (`server/`)
+## 4. Esquema de Banco de Dados no Servidor (`server/src/server/database.py`)
 
-O servidor pode adotar SQLite local ou PostgreSQL com as seguintes tabelas:
+O servidor utiliza SQLite (`data/relay.db` ou caminho definido em `SHED_RELAY_DB`) com as seguintes tabelas:
 
 ```sql
 -- 1. Usuários e Chaves de Identidade
-CREATE TABLE users (
+CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     username TEXT UNIQUE NOT NULL,
-    password_hash TEXT NOT NULL,          -- Hash com Argon2 ou bcrypt
+    password_hash TEXT NOT NULL,          -- Hash Argon2id (via pwdlib) do relay_login_secret
     public_identity_key TEXT,             -- Chave pública de longo prazo em PEM
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    last_seen DATETIME DEFAULT CURRENT_TIMESTAMP
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
 -- 2. Gestão de Amizades e Solicitações
-CREATE TABLE friendships (
+CREATE TABLE IF NOT EXISTS friendships (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    requester_id INTEGER NOT NULL REFERENCES users(id),
-    addressee_id INTEGER NOT NULL REFERENCES users(id),
-    status TEXT CHECK(status IN ('PENDING', 'ACCEPTED', 'REJECTED', 'BLOCKED')) DEFAULT 'PENDING',
+    requester_username TEXT NOT NULL,
+    addressee_username TEXT NOT NULL,
+    status TEXT CHECK(status IN ('PENDING', 'ACCEPTED')) NOT NULL DEFAULT 'PENDING',
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE(requester_id, addressee_id)
+    UNIQUE(requester_username, addressee_username),
+    FOREIGN KEY(requester_username) REFERENCES users(username),
+    FOREIGN KEY(addressee_username) REFERENCES users(username)
 );
 
 -- 3. Mensagens Offline (Store-and-Forward)
-CREATE TABLE offline_messages (
+CREATE TABLE IF NOT EXISTS offline_messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     recipient_username TEXT NOT NULL,
     sender_username TEXT NOT NULL,
@@ -120,29 +123,34 @@ CREATE TABLE offline_messages (
 
 ### Autenticação
 * `POST /auth/register`
-  - **Body**: `{ "username": "alice", "password": "...", "public_identity_key": "..." }`
-  - Cria o usuário, gera o hash da senha e salva a chave de identidade.
-* `POST /auth/login`
-  - **Body**: `{ "username": "alice", "password": "..." }`
-  - **Retorno**: `{ "access_token": "<jwt_token>", "token_type": "bearer" }`
+  - **Body**: `{ "username": "alice", "password": "<relay_login_secret>", "public_identity_key": "..." }`
+  - Cria o usuário, gera o hash Argon2id e salva a chave de identidade pública.
+* `POST /auth/login` (JSON) e `POST /auth/token` (OAuth2 form para Swagger UI)
+  - **Body**: `{ "username": "alice", "password": "<relay_login_secret>" }`
+  - **Retorno**: `{ "access_token": "<jwt_token>", "token_type": "bearer", "username": "alice" }`
+  - Protegidos por rate limit (5 tentativas / 15 min por IP e usuário, `429`) e resposta idêntica para usuário inexistente ou senha errada.
 
 ### Busca de Usuários & Amizades
 * `GET /users/search?q={termo}`
-  - Retorna usuários correspondentes (ex: `[{ "username": "bob", "public_identity_key": "..." }]`).
-* `POST /friends/request/{username}`
-  - Cria solicitação de amizade com status `PENDING`.
-* `POST /friends/accept/{username}`
+  - Retorna usuários correspondentes (`[{ "username": "bob", "public_identity_key": "...", "created_at": "..." }]`).
+* `GET /users/{target_username}/identity-key`
+  - Retorna a chave pública de identidade do contato para validação ECDSA/TOFU.
+* `POST /friends/request/{target_username}`
+  - Cria solicitação de amizade com status `PENDING` (ou aceita automaticamente se já houver solicitação inversa pendente).
+* `POST /friends/accept/{requester_username}`
   - Atualiza solicitação para `ACCEPTED`.
-* `POST /friends/reject/{username}`
-  - Atualiza para `REJECTED` ou remove.
+* `POST /friends/reject/{requester_username}`
+  - Remove a solicitação pendente (`REJECTED`).
+* `DELETE /friends/{friend_username}`
+  - Remove o vínculo de amizade.
 * `GET /friends`
-  - Lista amigos confirmados e solicitações pendentes.
+  - Lista `friends`, `pending_received` e `pending_sent`.
 
 ### WebSocket Autenticado
-* `GET /ws?token={access_token}`
-  - Valida o token JWT.
-  - Vincula o WebSocket ao `username` verificado no payload do token.
-  - Entrega imediatamente mensagens pendentes da tabela `offline_messages`.
+* `WS /ws/{username}`
+  - Valida o token JWT enviado no cabeçalho `Authorization: Bearer <access_token>` (com fallback legado `?token=` pendente de remoção no item de transporte seguro em [TODO.md](../TODO.md)).
+  - Verifica se o `sub` do JWT corresponde ao `{username}` da rota.
+  - Entrega envelopes pendentes da tabela `offline_messages` como `OFFLINE_DELIVERY` e remove cada item após `OFFLINE_ACK`.
 
 ---
 
@@ -157,10 +165,12 @@ sequenceDiagram
     actor Bob as Usuário (Bob)
 
     Alice->>ClientAPI: Login / Iniciar App
-    ClientAPI->>Relay: POST /auth/login
+    ClientAPI->>ClientAPI: Split-Key (Argon2id + HKDF) → local_storage_key & relay_login_secret
+    ClientAPI->>Relay: POST /auth/login (relay_login_secret)
     Relay-->>ClientAPI: Retorna JWT Token
-    ClientAPI->>Relay: Abre WebSocket (/ws?token=JWT)
-    Relay-->>ClientAPI: Conexão Estabelecida + Envia Mensagens Offline Pendentes
+    ClientAPI->>Relay: Abre WebSocket (/ws/alice + Authorization: Bearer JWT)
+    Relay-->>ClientAPI: Conexão Estabelecida + Envia OFFLINE_DELIVERY pendentes
+    ClientAPI->>Relay: OFFLINE_ACK (por mensagem processada)
 
     Alice->>ClientAPI: Buscar usuário "bob"
     ClientAPI->>Relay: GET /users/search?q=bob
@@ -169,28 +179,18 @@ sequenceDiagram
 
     Alice->>ClientAPI: Adicionar Bob
     ClientAPI->>Relay: POST /friends/request/bob
-    Relay-->>Bob: Notificação / Pendência de amizade
+    Relay-->>Bob: Solicitação registrada (pending_received)
 
-    Note over ClientAPI,Relay: Ao aprovar a amizade, o handshake ECDH + Serpent inicia normalmente
+    Note over ClientAPI,Relay: Ao aprovar a amizade, o handshake ECDH assinado com ECDSA + Serpent inicia normalmente
 ```
 
 ---
 
-## 7. Roteiro de Implementação Sugerido
+## 7. Status da Implementação
 
-1. **Fase 1 (Servidor - Banco & Auth)**:
-   - Adicionar `passlib[argon2]` ou `bcrypt` e `pyjwt` às dependências do `server/pyproject.toml`.
-   - Criar banco SQLite e modelos de dados para `User`, `Friendship` e `OfflineMessage`.
-   - Implementar endpoints `/auth/register` e `/auth/login`.
+1. **Fase 1 (Servidor - Banco & Auth)** — ✅ Concluída (`pwdlib` com Argon2id, `PyJWT` com `SHED_JWT_SECRET` obrigatório, SQLite em `server/src/server/database.py`, endpoints `/auth/register`, `/auth/login`, `/auth/token` e rate limit).
+2. **Fase 2 (Servidor - Proteção do WebSocket & Fila Offline)** — ✅ Concluída (`/ws/{username}` com validação JWT, limites de tamanho/formato, fila offline limitada a 50 mensagens / TTL 24h e exclusão via `OFFLINE_ACK`).
+3. **Fase 3 (Servidor - Gestão de Amigos)** — ✅ Concluída (busca, consulta de chave pública de identidade, ciclo completo de amizades e roteamento *Friends-Only*).
+4. **Fase 4 (Cliente Local & Frontend)** — ✅ Concluída (API modular em `client/backend/src/backend/`, autenticação Bearer nas rotas locais, proxy de amizades, `listen_to_relay` com cabeçalho `Authorization: Bearer` e interface React integrada).
 
-2. **Fase 2 (Servidor - Proteção do WebSocket)**:
-   - Modificar `/ws/{username}` para validar o token JWT emitido.
-   - Implementar salvamento de envelopes na tabela `offline_messages` caso o destinatário não esteja conectado.
-
-3. **Fase 3 (Servidor - Gestão de Amigos)**:
-   - Implementar endpoints de busca e gerenciamento de solicitações de amizade.
-
-4. **Fase 4 (Cliente Local)**:
-   - Atualizar `client/backend/src/backend/api.py` para armazenar o token JWT de sessão.
-   - Atualizar a rotina de reconexão do WebSocket (`listen_to_relay`) passando o token.
-   - Expor rotas de proxy na API local para que o React possa chamar a busca e o gerenciamento de amigos.
+Pendências remanescentes de produção (TLS/WSS, remoção do fallback `?token=`, cifragem do histórico local em repouso, revogação de JWT) são rastreadas em [TODO.md](../TODO.md).

@@ -43,53 +43,59 @@ flowchart LR
 
 ## 📊 Status do Projeto para a Equipe (DONE / DOING / TO-DO)
 
-### ✅ 1. JÁ FOI FEITO (DONE — 100% Funcional e Testado)
+### ✅ 1. JÁ FOI FEITO (DONE — Base Funcional e Testada; POC não pronta para produção)
 
 #### 🔒 Motor Criptográfico (`client/backend/src/backend/`)
 - **Derivação de Senha Dividida (*Split-Key Password Derivation*)** ([`crypto.py`](client/backend/src/backend/crypto.py)):
   - A senha mestre digitada pelo usuário **nunca é enviada ao Servidor Relé**.
-  - O cliente aplica `HKDF-SHA256` localmente para dividir a senha em duas chaves de 256 bits matematicamente independentes:
+  - O cliente aplica **Argon2id** (64 MiB, 3 iterações, 4 lanes, sal aleatório de 16 bytes por usuário) e depois `HKDF-SHA256` para derivar duas chaves de 256 bits matematicamente independentes:
     1. `local_storage_key`: Fica 100% na máquina local para cifrar a Chave Privada de Identidade no banco SQLite.
-    2. `relay_login_secret`: Enviada ao Servidor Relé para autenticação com hash **Argon2**.
+    2. `relay_login_secret`: Enviada ao Servidor Relé para autenticação com hash **Argon2id**.
 - **Chaves de Identidade ECDSA + Handshake ECDH Assinado (`SECP384R1`)** ([`crypto.py`](client/backend/src/backend/crypto.py) & [`session.py`](client/backend/src/backend/session.py)):
   - Cada conta gera um par de Chaves de Identidade permanente (`ECDSA`) no momento do registro.
-  - A cada nova conversa, um par de chaves efêmero `ECDH` é gerado e **assinado digitalmente com ECDSA-SHA256**, impedindo ataques *Man-in-the-Middle* (MitM).
+  - A cada nova conversa, um par de chaves efêmero `ECDH` é gerado e **assinado digitalmente com ECDSA-SHA256** (obrigatório; handshakes sem assinatura válida são recusados), impedindo ataques *Man-in-the-Middle* (MitM).
 - **Fixação de Identidade TOFU (*Trust On First Use*)** ([`storage.py`](client/backend/src/backend/storage.py) & [`relay_client.py`](client/backend/src/backend/relay_client.py)):
   - No primeiro contato com um amigo, a API local fixa a Chave de Identidade pública dele na tabela `trusted_identities`. Se o servidor tentar trocar essa chave no futuro, a conexão é bloqueada imediatamente.
-- **Cifragem Simétrica Serpent-CBC + Encrypt-then-MAC (`HMAC-SHA256`)** ([`serpent_enc.py`](client/backend/src/backend/serpent_enc.py)):
-  - O segredo compartilhado do ECDH passa por `HKDF-SHA256` para derivar duas chaves independentes de 256 bits (`enc_key` e `mac_key`).
-  - Cada mensagem recebe um IV aleatório de 16 bytes, é cifrada com **Serpent-CBC** e assinada com **HMAC-SHA256**:
-    $$\text{Payload} = \underbrace{\text{IV}}_{16\text{B}} \;\parallel\; \underbrace{\text{Texto Cifrado (Serpent)}}_{N \times 16\text{B}} \;\parallel\; \underbrace{\text{HMAC-SHA256}}_{32\text{B}}$$
-  - O destinatário valida o lacre HMAC **antes** de tentar decifrar qualquer byte.
+- **Cifragem Simétrica Serpent-CBC + Rotação por Época/Direção + Encrypt-then-MAC (`HMAC-SHA256`)** ([`serpent_enc.py`](client/backend/src/backend/serpent_enc.py), [`key_rotations.py`](client/backend/src/backend/key_rotations.py) & [`session.py`](client/backend/src/backend/session.py)):
+  - A chave de sessão do ECDH deriva chaves independentes (`enc_key` e `mac_key` de 256 bits) **por época de rotação e por direção** (`remetente->destinatário`) via `HKDF-SHA256`.
+  - Cada mensagem recebe um IV aleatório de 16 bytes, é cifrada com **Serpent-CBC** e autenticada com **HMAC-SHA256** sobre `AAD (SKR1+época) + IV + cifra`:
+    $$\text{Payload} = \underbrace{\text{SKR1} \parallel \text{época}}_{12\text{B (AAD)}} \;\parallel\; \underbrace{\text{IV}}_{16\text{B}} \;\parallel\; \underbrace{\text{Texto Cifrado (Serpent)}}_{N \times 16\text{B}} \;\parallel\; \underbrace{\text{HMAC-SHA256}}_{32\text{B}}$$
+  - O destinatário valida o lacre HMAC em tempo constante **antes** de tentar decifrar qualquer byte.
 - **Código de Segurança (*Safety Number*)** ([`session.py`](client/backend/src/backend/session.py)):
   - Impressão digital estável de 6 blocos de 5 dígitos (`SHA-256` das chaves públicas de identidade permanentes ordenadas) para conferência fora de banda; TOFU bloqueia uma troca automática de identidade.
 
 #### 🌐 Servidor Relé Central (`server/src/server/`)
-- **Autenticação Argon2 + JWT (`OAuth2PasswordBearer`)** ([`auth.py`](server/src/server/auth.py) & [`__init__.py`](server/src/server/__init__.py)):
-  - Registro (`POST /auth/register`), Login (`POST /auth/login` + botão **Authorize** do Swagger UI) e validação obrigatória de JWT no WebSocket (`/ws/{username}?token={jwt}`).
+- **Autenticação Argon2id + JWT + Rate Limit (`OAuth2PasswordBearer`)** ([`auth.py`](server/src/server/auth.py) & [`__init__.py`](server/src/server/__init__.py)):
+  - Segredo JWT obrigatório via variável de ambiente `SHED_JWT_SECRET` (mínimo 32 caracteres; recusa iniciar sem segredo ou com valor de desenvolvimento).
+  - Registro (`POST /auth/register`), Login (`POST /auth/login` + `/auth/token` para o botão **Authorize** do Swagger UI), rate limit de 5 tentativas por IP/usuário em janela de 15 minutos (`429`) e validação obrigatória de JWT no WebSocket (`/ws/{username}` via cabeçalho `Authorization: Bearer`, com fallback legado `?token=`).
 - **Descoberta de Contatos e Grafo de Amizades** ([`database.py`](server/src/server/database.py)):
   - Busca (`GET /users/search?q=...`), chave de identidade (`GET /users/{user}/identity-key`) e ciclo completo de amizades (`POST /friends/request/{user}`, `POST /friends/accept/{user}`, `POST /friends/reject/{user}`, `DELETE /friends/{user}`, `GET /friends`).
-- **Roteamento *Friends-Only* e Fila Offline (*Store-and-Forward*)**:
-  - Bloqueia mensagens entre usuários que não são amigos aceitos e armazena pacotes cifrados em `offline_messages` quando o destinatário está desconectado, entregando automaticamente no próximo login.
-- **Auditoria Visual no Terminal do Relé (`RelayAuditor`)** ([`server/src/server/audit.py`](server/src/server/audit.py)):
-  - Exibe em tempo real no terminal do servidor todas as autenticações, conexões WebSocket, trocas de chaves (`KEY_EXCHANGE` com chaves públicas e assinaturas ECDSA) e o raio-X dos pacotes cifrados (`IV` + `Ciphertext Serpent` + `HMAC-SHA256`), provando visualmente que o servidor **não tem acesso ao texto em claro**.
+- **Roteamento *Friends-Only*, Limites de Tamanho e Fila Offline (*Store-and-Forward*)** ([`limits.py`](server/src/server/limits.py) & [`database.py`](server/src/server/database.py)):
+  - Bloqueia mensagens entre usuários que não são amigos aceitos e aplica limites de tamanho/formato (HTTP 256 KiB, WebSocket 64 KiB, envelope 32 KiB, usernames ASCII 3–32 chars).
+  - Armazena pacotes cifrados em `offline_messages` com TTL de 24 horas e limite de 50 mensagens por destinatário (recusando novas mensagens com `OFFLINE_QUEUE_FULL` se cheia), removendo cada item somente após confirmação `OFFLINE_ACK`.
+- **CORS Restrito e Auditoria Visual no Terminal do Relé (`RelayAuditor`)** ([`server/src/server/audit.py`](server/src/server/audit.py)):
+  - CORS restrito às origens configuradas (`SHED_ALLOWED_ORIGINS` ou origens locais padrão, `allow_credentials=False`).
+  - Exibe em tempo real no terminal do servidor todas as autenticações, conexões WebSocket, trocas de chaves e o raio-X dos pacotes cifrados (`Cabeçalho SKR1+época` + `IV` + `Ciphertext Serpent` + `HMAC-SHA256`), sem registrar senhas, hashes, JWTs ou texto claro. A rota `/audit-log` exige autenticação JWT.
 
 #### 🖥️ API Local Modularizada e Otimizada (`client/backend/src/backend/`)
 - Código refatorado, sem duplicações e dividido por responsabilidade:
-  - [`api.py`](client/backend/src/backend/api.py): Inicialização enxuta do FastAPI e ciclo de vida (`lifespan`).
-  - [`routes.py`](client/backend/src/backend/routes.py): Rotas organizadas por domínio (`Autenticação`, `Amigos & Descoberta`, `Chat E2EE`), incluindo proxy completo de amizades (`request`, `accept`, `reject`, `DELETE`, `list`).
-  - [`local_auth.py`](client/backend/src/backend/local_auth.py): Registro/login Split-Key, `OAuth2PasswordBearer` e modo offline (`POST /auth/logout`).
-  - [`relay_client.py`](client/backend/src/backend/relay_client.py): Cliente WebSocket resiliente com tabela de despacho (`_ENVELOPE_HANDLERS`), helper HTTP centralizado (`relay_request`), validação TOFU e fila de mensagens aguardando handshake.
-  - [`state.py`](client/backend/src/backend/state.py) & [`storage.py`](client/backend/src/backend/storage.py): Estado das sessões em memória e persistência SQLite local de identidade, confiança TOFU e histórico (`data/<usuario>_history.db`).
-  - [`audit.py`](client/backend/src/backend/audit.py): `SecurityAuditor` colorido por módulo (`[AUTH]`, `[ECDH]`, `[ECDSA]`, `[SERPENT]`, `[STORAGE]`, `[API]`) para demonstração passo a passo no terminal do cliente.
-- **Correção na Camada de Serviços do Frontend**:
-  - Corrigido o arquivo [`client/frontend/src/services/securityService.js`](client/frontend/src/services/securityService.js) para exportar corretamente `buscarSafetyNumber(contato)`.
+  - [`api.py`](client/backend/src/backend/api.py): Inicialização enxuta do FastAPI, CORS restrito, limite de corpo HTTP (`256 KiB`) e ciclo de vida (`lifespan`).
+  - [`routes.py`](client/backend/src/backend/routes.py): Rotas organizadas por domínio (`Autenticação`, `Amigos & Descoberta`, `Chat E2EE`), todas protegidas por Bearer token vinculado ao usuário ativo (`401` sem token / `403` token de outro usuário), incluindo proxy completo de amizades (`request`, `accept`, `reject`, `DELETE`, `list`).
+  - [`local_auth.py`](client/backend/src/backend/local_auth.py): Registro/login Split-Key (`Argon2id` + `HKDF`), validação real de Bearer token (`401`/`403`), `OAuth2PasswordBearer` e modo offline (`POST /auth/logout`).
+  - [`relay_client.py`](client/backend/src/backend/relay_client.py): Cliente WebSocket com autenticação via cabeçalho `Authorization: Bearer`, tabela de despacho (`_ENVELOPE_HANDLERS`), helper HTTP centralizado (`relay_request`), confirmação `OFFLINE_ACK`, validação TOFU e fila de mensagens aguardando handshake.
+  - [`state.py`](client/backend/src/backend/state.py), [`storage.py`](client/backend/src/backend/storage.py), [`limits.py`](client/backend/src/backend/limits.py), [`key_rotations.py`](client/backend/src/backend/key_rotations.py) & [`relay_protection.py`](client/backend/src/backend/relay_protection.py): Estado das sessões em memória, persistência SQLite local de identidade/TOFU/histórico (`data/<usuario>_history.db`), validação de limites (texto até 2500 bytes UTF-8), rotação de chaves e janela deslizante anti-replay.
+  - [`audit.py`](client/backend/src/backend/audit.py): `SecurityAuditor` colorido por módulo (`[AUTH]`, `[ECDH]`, `[ECDSA]`, `[HANDSHAKE]`, `[TOFU]`, `[SERPENT]`, `[REPLAY]`, `[STORAGE]`, `[API]`) sem exposição de senhas, chaves brutas nem texto claro.
+- **Interface React e Camada de Serviços (`client/frontend/`)**:
+  - Login/registro, busca de usuários, gestão de convites e amigos, chat com scroll estilizado, tema claro/escuro e modal de verificação manual do Safety Number ([`securityService.js`](client/frontend/src/services/securityService.js) exportado em [`index.js`](client/frontend/src/services/index.js)).
 - **Forward secrecy por sessão e proteção contra *Replay Attack*** ([`session.py`](client/backend/src/backend/session.py), [`storage.py`](client/backend/src/backend/storage.py)):
   - A chave privada efêmera ECDH é descartada após a derivação; a chave de sessão e os contadores anti-replay ficam apenas em memória. Ao reiniciar ou sair, é necessário um novo handshake.
   - Chaves de sessão legadas persistidas no SQLite são removidas na inicialização. Mensagens cifradas pendentes de uma sessão encerrada não podem ser recuperadas com uma sessão nova.
   - Cada mensagem leva `seq` + `ts` + `sid` dentro do payload autenticado; duplicatas e sequências antigas fora da janela deslizante de 64 posições são rejeitadas. Mensagens fora de ordem dentro da janela são aceitas.
-- **Suítes de testes automatizados**:
-  - Há testes de integração no Servidor Relé, no Cliente Local e no Frontend. A cobertura de segurança continua em expansão; veja as lacunas registradas no [roadmap](TODO.md).
+- **Suítes de testes automatizados (96 testes passando)**:
+  - **Servidor Relé:** 19 testes (`pytest`).
+  - **Cliente Local:** 70 testes (`pytest`, incluindo demonstração dos pilares e controles de segurança).
+  - **Frontend:** 7 testes (`vitest`).
+  - Veja o acompanhamento completo e as limitações declaradas em [TODO.md](TODO.md).
 
 ---
 
@@ -101,7 +107,10 @@ flowchart LR
 
 ### 🔴 3. AINDA PRECISA SER FEITO (TO-DO — Próximos Passos)
 
-- Nenhuma tarefa obrigatória pendente no backend. Ideias opcionais: rotação periódica da chave de sessão (*forward secrecy*), janela deslizante anti-replay e testes automatizados para o frontend.
+A aplicação é uma **POC acadêmica** e **não deve ser considerada pronta para produção**. Pendências registradas em [TODO.md](TODO.md):
+- **P1 — Transporte e execução seguros:** habilitar e exigir TLS/WSS no relé, remover o fallback `?token=` na query string do WebSocket e desabilitar `--reload` e documentação pública (`/docs`) fora de desenvolvimento.
+- **P2 (se sobrar tempo):** cifrar o histórico local (`messages`) em repouso no SQLite, revogação de tokens JWT (`jti`/logout no relé), enforcement de constraints (`PRAGMA foreign_keys = ON`) e transações atômicas no SQLite, e testes de propriedade/fuzz no parser de envelopes.
+- **Limitações declaradas:** não-repúdio fora do escopo (Opção B: HMAC usa chave compartilhada), protocolo customizado sem auditoria externa (Serpent-CBC + HMAC em vez de AEAD padrão), forward secrecy por sessão (não por mensagem) e visibilidade de metadados no relé.
 
 ---
 
@@ -127,10 +136,11 @@ uma conversa entre dois usuários na mesma máquina:
 Abra uma janela para cada usuário. Não use a mesma porta do frontend para as
 duas contas, pois cada usuário precisa manter seu próprio WebSocket conectado
 ao relé.
-Isso abrirá automaticamente **3 janelas de terminal** lado a lado (perfeito para mostrar à professora toda a movimentação criptográfica em tempo real):
-- **Servidor Relé (`:8000`)**: Mostra os logs do `RelayAuditor` (`[AUTH]`, `[WS]`, `[HANDSHAKE]`, `[E2EE-MSG]` com `IV`, `Ciphertext` e `HMAC`, provando que o servidor só vê dados cifrados).
-- **Cliente Local 1 (`:8001`)**: Mostra os logs do `SecurityAuditor` de Bob (geração de chaves, derivação HKDF, cifragem/decifragem Serpent).
-- **Cliente Local 2 (`:8002`)**: Mostra os logs do `SecurityAuditor` de Alice.
+Isso abrirá automaticamente **5 janelas de terminal** (3 de backend/relé e 2 de frontend React), ideais para acompanhar toda a movimentação criptográfica em tempo real:
+- **Servidor Relé (`:8000`)**: Mostra os logs do `RelayAuditor` (`[AUTH]`, `[WS]`, `[HANDSHAKE]`, `[E2EE-REDE]` com `SKR1+época`, `IV`, `Ciphertext` e `HMAC`, provando que o servidor só vê dados cifrados).
+- **Cliente Local 1 (`:8001`)**: Mostra os logs do `SecurityAuditor` do Usuário 1 (geração de chaves, derivação Argon2id/HKDF, cifragem/decifragem Serpent).
+- **Cliente Local 2 (`:8002`)**: Mostra os logs do `SecurityAuditor` do Usuário 2.
+- **Frontends React (`:5173` e `:5174`)**: Interfaces web conectadas respectivamente às APIs `:8001` e `:8002`.
 
 Interfaces Swagger UI interativas:
 - **Servidor Relé**: `http://127.0.0.1:8000/docs`
@@ -150,10 +160,9 @@ Interfaces Swagger UI interativas:
      - Confira o código de segurança em `GET /chat/safety-number/bob`.
    - Na aba de **Bob (`:8001`)**:
      - Consulte `GET /chat/history/alice` para ler a mensagem decifrada!
-4. **Testar Mensagens Offline (*Store-and-Forward*)**:
-   - Na aba de **Bob (`:8001`)**: Execute `POST /auth/logout` (Bob entra em modo Offline).
-   - Na aba de **Alice (`:8002`)**: Envie mensagens em `POST /chat/send/bob` (o terminal do Relé mostrará o pacote sendo salvo na fila `OFFLINE`).
-   - Na aba de **Bob (`:8001`)**: Faça login novamente em `POST /auth/login` e consulte `GET /chat/history/alice` — todas as mensagens enviadas enquanto Bob estava offline terão sido entregues e decifradas!
+4. **Testar Fila Offline (*Store-and-Forward*) e Forward Secrecy**:
+   - **Fila offline antes do handshake:** com **Bob (`:8001`)** offline (`POST /auth/logout`) **antes** de estabelecer sessão, **Alice (`:8002`)** envia uma mensagem em `POST /chat/send/bob` — o Relé guarda o `KEY_EXCHANGE_INIT` na fila `OFFLINE` e a mensagem aguarda localmente; quando Bob faz `POST /auth/login`, o handshake conclui automaticamente e a mensagem é entregue, confirmada com `OFFLINE_ACK` e decifrada.
+   - **Trade-off de Forward Secrecy:** após já existir uma sessão ativa, se Bob fizer `POST /auth/logout` (descartando a chave de sessão da memória), pacotes cifrados na sessão anterior **não** serão decifráveis numa nova sessão — um novo handshake efêmero será negociado automaticamente.
 
 ### Executando os Testes Automatizados
 ```powershell

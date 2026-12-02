@@ -12,7 +12,7 @@
 
 ## 0. Como usar este documento
 
-- 📖 **Material de apoio:** antes de gravar, revisem [docs/COMO_FUNCIONA.md](docs/COMO_FUNCIONA.md) e o [TODO.md](TODO.md) (todos os itens de **P0** e **P1 – Protocolo criptográfico** estão concluídos e cobertos por testes).
+- 📖 **Material de apoio:** antes de gravar, revisem [docs/COMO_FUNCIONA.md](docs/COMO_FUNCIONA.md) e o [TODO.md](TODO.md) (todos os itens de **P0**, **P1 – Protocolo criptográfico** e limites/fila offline de **P1 – Disponibilidade** estão concluídos e cobertos por testes).
 - Cada **Parte** tem um apresentador — preencham os nomes na tabela abaixo.
 - Frases em *itálico* são sugestões de fala (falem com naturalidade, sem decorar).
 - 💡 = dica de gravação. ⚠️ = cuidado para não contradizer o código.
@@ -23,7 +23,7 @@
 | 2 | 3:30–8:30 | Cadastro, login e **criação das chaves** (Split-Key Argon2id + ECDSA + Auth real) | _______ |
 | 3 | 8:30–14:00 | Amizades e **compartilhamento das chaves** (ECDH + ECDSA obrigatório + TOFU + Safety Number) | _______ |
 | 4 | 14:00–19:30 | Mensagens (**Serpent-CBC + HMAC direcional + rotação**), raio-X, **Forward Secrecy** e fila offline | _______ |
-| 5 | 19:30–25:00 | **Evidências de ataques e defesas** (demo guiada via `pytest -s` + 88 testes), não-repúdio e limitações | _______ |
+| 5 | 19:30–25:00 | **Evidências de ataques e defesas** (demo guiada via `pytest -s` + 96 testes), não-repúdio e limitações | _______ |
 | 6 | 25:00–27:00 | Encerramento e tabela final de evidências | (Apresentador 1) |
 
 ---
@@ -103,7 +103,7 @@ Tenha o **DB Browser for SQLite** (ou CLI `sqlite3`) pronto para abrir `client/b
 | **Integridade** | **Encrypt-then-MAC (HMAC-SHA256)** sobre `AAD (SKR1+época) + IV + cifra`, chaves independentes por direção, **anti-replay** (`seq`+`ts`+`sid` + janela deslizante de 64), **CORS restrito** | Teste alterando 1 bit no cabeçalho, no IV e na cifra rejeitado **antes** de decifrar; replay/reflexão bloqueados; origem CORS estranha rejeitada |
 | **Autenticidade** | **ECDSA SECP384R1** obrigatório no handshake ECDH, **TOFU**, **Safety Number estável**, **Argon2id + JWT** (sem segredo padrão), validação real de Bearer na API local e auditoria | Handshake sem assinatura ou MitM recusado; TOFU bloqueia troca de identidade; Safety Number igual nos 2 navegadores; API retorna `401` sem token e `403` para token de outro usuário |
 
-*Bônus de Disponibilidade:* Rate Limit em login/registro (`429`) + erro idêntico para usuário inexistente/senha errada.
+*Bônus de Disponibilidade:* Rate Limit em login/registro (`429`) + erro idêntico para usuário inexistente/senha errada + limites de tamanho/formato (`413`/`1009`/`422`) + fila offline limitada (50 mensagens / TTL 24h / `OFFLINE_ACK`).
 
 **Transição:** *"Vamos começar pela criação das chaves e autenticação no cadastro e login."*
 
@@ -243,7 +243,7 @@ O que apontar em cada bloco no terminal:
 - **`-k integridade`:** chaves direcionais (`Alice->Bob != Bob->Alice`); 1 bit alterado em `Cabeçalho`, `IV` e `Cifra` rejeitado pelo HMAC **antes** de `serpent_cbc_decrypt` ser chamado; anti-replay (janela de 64, duplicata, reflexão e timestamp futuro); CORS bloqueando `http://evil.example`.
 - **`-k autenticidade`:** handshake sem assinatura recusado; MitM barrado por ECDSA; MitM no 1º contato detectado pela divergência do Safety Number; TOFU bloqueando troca de identidade; Safety Number estável entre sessões; API local retornando `401` (anônimo) e `403` (token de outro usuário).
 
-Em seguida, rode o resumo das 3 suítes completas (**88 testes passando**):
+Em seguida, rode o resumo das 3 suítes completas (**96 testes passando**):
 
 ```bash
 client\backend\.venv\Scripts\python -m pytest -q client\backend\tests
@@ -251,10 +251,10 @@ server\.venv\Scripts\python -m pytest -v server\tests
 npm --prefix client\frontend test -- --run
 ```
 
-Destacar nos testes do **Servidor Relé** (`13 passed`) e **Frontend** (`7 passed`):
+Destacar nos testes do **Servidor Relé** (`19 passed`) e **Frontend** (`7 passed`):
 - **Autenticidade / Confidencialidade:** `test_server_startup_requires_a_secure_jwt_secret`, `test_audit_log_requires_authentication`, `test_relay_audit_logs_do_not_expose_secrets_and_parse_skr1_iv`.
 - **Integridade:** `test_relay_cors_rejects_unknown_origin`.
-- **Disponibilidade (bônus):** `test_login_uses_same_error_for_unknown_user_and_wrong_password` e `test_login_and_oauth_token_share_ip_and_username_limits` (`429`).
+- **Disponibilidade (bônus):** `test_login_uses_same_error_for_unknown_user_and_wrong_password`, `test_login_and_oauth_token_share_ip_and_username_limits` (`429`), `test_offline_queue_limit_expiration_and_ack`, `test_websocket_refuses_new_offline_message_when_queue_is_full` e `test_http_and_websocket_size_limits` (`413`/`1009`).
 - **Frontend:** envio automático de `Authorization: Bearer`, tratamento de erro de login e diálogo de Safety Number.
 
 ### Bloco B – Não-Repúdio e Limitações Declaradas (≈1:30)
@@ -282,7 +282,7 @@ Mostrar em um slide curto (demonstra maturidade técnica):
 | **Confidencialidade** | **Serpent-256 CBC**, chaves por época/direção, **Forward Secrecy**, logs sem segredos | Raio-X no Relé (IV idêntico, cifra ilegível), zero texto/senha/JWT nos logs, sessão antiga não decifra após logout |
 | **Integridade** | **Encrypt-then-MAC (HMAC-SHA256)** sobre `AAD+IV+cifra`, **anti-replay** janela 64, **CORS restrito** | Teste de 1 bit alterado rejeitado antes de decifrar (`header`/`iv`/`ciphertext`), replay rejeitado, CORS bloqueando origem externa |
 | **Autenticidade** | **ECDSA obrigatório** no handshake, **TOFU**, **Safety Number estável**, **Argon2 + JWT** (sem padrão), Bearer real na API local e auditoria | Handshake sem assinatura/MitM recusado, TOFU bloqueia troca, rotas retornam `401`/`403`, startup falha sem `SHED_JWT_SECRET` |
-| **Bônus & Limitações** | Rate limit (`429`), erro idêntico no login, **Não-repúdio** declarado fora do escopo | Testes do Relé + declaração explícita das limitações |
+| **Bônus & Limitações** | Rate limit (`429`), erro idêntico no login, limites de tamanho (`413`/`1009`/`422`), fila offline limitada (50 msgs / 24h / ACK) e **Não-repúdio** declarado fora do escopo | Testes do Relé e Cliente (`96 passed`) + declaração explícita das limitações |
 
 - Fechar agradecendo e reforçando os nomes da equipe.
 
@@ -306,4 +306,4 @@ Mostrar em um slide curto (demonstra maturidade técnica):
 - **Relé não sobe:** confirme `SHED_JWT_SECRET` com ≥ 32 caracteres (o `start-dev.ps1` gera automaticamente) e porta `8000` livre.
 - **Erro `401` após reiniciar o Relé:** o `start-dev.ps1` gera um segredo JWT novo a cada execução; faça **Sair** e **Entrar** novamente no navegador.
 - **Login falha após apagar só um banco:** apague `server/data/relay.db` **e** `client/backend/data/*.db` juntos e cadastre novamente.
-- **Último recurso em uma etapa:** mostre a demo guiada `pytest -s tests/test_demo_pilares.py` e os **88 testes automatizados passando** (`68` cliente + `13` servidor + `7` frontend), que cobrem todos os fluxos e ataques.
+- **Último recurso em uma etapa:** mostre a demo guiada `pytest -s tests/test_demo_pilares.py` e os **96 testes automatizados passando** (`70` cliente + `19` servidor + `7` frontend), que cobrem todos os fluxos e ataques.

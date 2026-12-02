@@ -1,16 +1,33 @@
-# React + Vite
+# Shed — Frontend Web (React + Vite)
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+Interface web do cliente **Shed**, responsável apenas pela camada de apresentação e comunicação HTTP autenticada (`Authorization: Bearer`) com a **API Local** do usuário (`client/backend`). Nenhuma chave privada ou operação criptográfica roda no navegador.
 
-Currently, two official plugins are available:
+## Funcionalidades
+- Cadastro, login e logout (`sessionStorage` guarda apenas o Bearer token da sessão).
+- Busca de usuários, envio/aceite/recusa de solicitações de amizade (com estados `"Pendente"` e `"Amigos"`).
+- Lista de conversas, histórico de mensagens com barra de scroll estilizada e alternância de tema claro/escuro.
+- Modal de **Safety Number** com verificação manual fora de banda e alerta caso o código mude em relação ao confirmado localmente.
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+## Como executar
 
-## React Compiler
+Na pasta `client/frontend`:
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+```bash
+npm install
+npm run dev
+```
 
-## Expanding the ESLint configuration
+Para conectar em uma porta específica da API local (ex.: segunda instância na porta `8002`):
 
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and [`typescript-eslint`](https://typescript-eslint.io) in your project.
+```powershell
+$env:VITE_API_BASE_URL="http://127.0.0.1:8002"
+npm run dev -- --host 127.0.0.1 --port 5174
+```
+
+## Testes automatizados
+
+```bash
+npm test -- --run
+```
+
+Para mais detalhes sobre a arquitetura e o roadmap de segurança, veja [README.md](../../README.md) e [TODO.md](../../TODO.md).

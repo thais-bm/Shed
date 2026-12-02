@@ -32,13 +32,13 @@ Há controles importantes implementados, mas a aplicação ainda **não deve ser
 
 ### Servidor Relé Central (`server/src/server/`)
 - [x] **Autenticação Argon2 + JWT (`auth.py`, `__init__.py`)**:
-  - Endpoints `/auth/register` e `/auth/login` compatíveis com JSON e formulário OAuth2 do Swagger UI.
-  - Validação obrigatória de token JWT no WebSocket `/ws/{username}?token={jwt}`.
+  - Endpoints `/auth/register`, `/auth/login` e `/auth/token` compatíveis com JSON e formulário OAuth2 do Swagger UI.
+  - Validação obrigatória de token JWT no WebSocket `/ws/{username}`, priorizando o cabeçalho `Authorization: Bearer` (o cliente já envia via cabeçalho; `?token=` permanece apenas como fallback legado até a conclusão do item de transporte seguro).
 - [x] **Grafo de Amizades, Roteamento *Friends-Only* e Fila Offline (`database.py`)**:
   - Busca de usuários (`/users/search`), consulta de chave pública (`/users/{username}/identity-key`) e gestão completa de amigos (`request`, `accept`, `reject`, `DELETE`, `GET /friends`).
   - Bloqueio de pacotes entre não-amigos e armazenamento *Store-and-Forward* (`offline_messages`) para destinatários desconectados.
 - [x] **Auditoria Visual do Relé (`server/src/server/audit.py`)**:
-  - `RelayAuditor` exibe eventos de conexão, handshakes e envelopes. Os logs e endpoints de auditoria ainda precisam de revisão para remoção de dados sensíveis e controle de acesso; não são, por si só, prova de segurança *Zero-Knowledge*.
+  - `RelayAuditor` exibe eventos de conexão, handshakes e envelopes sem registrar senhas, hashes, JWTs nem texto claro. A rota `/audit-log` exige autenticação JWT, mas ainda retorna o histórico global para qualquer usuário autenticado (sem restrição por papel/admin); logs não são, por si só, prova de segurança *Zero-Knowledge*.
 
 ### Cliente Local & Frontend Base (`client/`)
 - [x] **Arquitetura Modular e Limpa (`client/backend/src/backend/`)**:
@@ -49,7 +49,7 @@ Há controles importantes implementados, mas a aplicação ainda **não deve ser
   - Corrigida a função `buscarSafetyNumber(contato)` e exportada no `index.js`.
 - [x] **Interface React de autenticação, amizades e chat**:
   - Implementados login/registro, busca de usuários, convites, lista de amigos, conversas e modal de Safety Number.
-  - Adicionados estados "Pendente" e "Já são amigos" no botão de adicionar amizade.
+  - Adicionados estados "Pendente" e "Amigos" no botão de adicionar amizade.
   - Adicionada barra de scroll estilizada para conversas com muitas mensagens.
 - [x] **Script de Inicialização (`start-dev.ps1`) e Testes Automatizados**:
   - Há testes pytest para servidor e cliente local, incluindo comunicação ponta a ponta, e testes Vitest para login e experiência de confiança do frontend. A cobertura de segurança ainda precisa ser ampliada conforme o backlog abaixo.
@@ -115,8 +115,8 @@ Cada item indica o pilar atendido e um teste de aceite curto, que pode virar evi
   - TTL de 24 horas, limite de 50 mensagens por destinatário e recusa de novas mensagens quando a fila estiver cheia; só apagar após confirmação de entrega (ACK).
   - Aceite: fila cheia recusa ou descarta conforme a política; mensagem expirada some; sem ACK, a mensagem permanece.
 - [ ] **Transporte e execução seguros** (Confidencialidade, Disponibilidade)
-  - TLS/WSS no relé; JWT fora da query string do WebSocket; sem `--reload` nem documentação pública fora de desenvolvimento; API local só em loopback.
-  - Aceite: conexão sem TLS é recusada em modo de produção; WebSocket autentica por cabeçalho ou primeira mensagem.
+  - TLS/WSS no relé (URLs no cliente ainda fixas em `http://`/`ws://`); remover o fallback `?token=` na query string do WebSocket (o cliente já envia `Authorization: Bearer` e o relé já o prioriza); sem `--reload` nem documentação pública (`/docs`, `/redoc`, `/openapi.json`) fora de desenvolvimento; manter API local só em loopback (`127.0.0.1`).
+  - Aceite: conexão sem TLS é recusada em modo de produção; WebSocket rejeita token na query string e autentica apenas por cabeçalho ou primeira mensagem.
 
 ## P2: Só se sobrar tempo
 
