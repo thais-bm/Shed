@@ -45,9 +45,15 @@ class LocalStorage:
                     username TEXT PRIMARY KEY,
                     encrypted_private_key_pem BLOB NOT NULL,
                     public_key_pem TEXT NOT NULL,
+                    kdf_salt BLOB,
                     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
                 )
             ''')
+            identity_columns = {
+                row[1] for row in cursor.execute("PRAGMA table_info(local_identity)").fetchall()
+            }
+            if "kdf_salt" not in identity_columns:
+                cursor.execute("ALTER TABLE local_identity ADD COLUMN kdf_salt BLOB")
             # TOFU (Trust On First Use): fixa a chave de identidade pública de cada contato
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS trusted_identities (
@@ -69,21 +75,26 @@ class LocalStorage:
     # -------------------------------------------------------------------------
     # Identidade Local (Cifrada com a metade local do Split-Key)
     # -------------------------------------------------------------------------
-    def save_my_identity(self, encrypted_private_key_pem: bytes, public_key_pem: str) -> None:
+    def save_my_identity(
+        self,
+        encrypted_private_key_pem: bytes,
+        public_key_pem: str,
+        kdf_salt: bytes | None = None,
+    ) -> None:
         with sqlite3.connect(self.db_path) as conn:
             cursor = conn.cursor()
             cursor.execute(
                 '''
-                INSERT OR REPLACE INTO local_identity (username, encrypted_private_key_pem, public_key_pem)
-                VALUES (?, ?, ?)
+                INSERT OR REPLACE INTO local_identity (username, encrypted_private_key_pem, public_key_pem, kdf_salt)
+                VALUES (?, ?, ?, ?)
                 ''',
-                (self.owner, encrypted_private_key_pem, public_key_pem),
+                (self.owner, encrypted_private_key_pem, public_key_pem, kdf_salt),
             )
             conn.commit()
         SecurityAuditor.log_step(
             "STORAGE",
             "Chave de Identidade local salva no cofre SQLite.",
-            "Chave privada protegida por local_storage_key.",
+            "Chave privada protegida por local_storage_key (derivada via Argon2id com sal aleatório).",
         )
 
     def get_my_identity(self) -> dict | None:
@@ -92,7 +103,7 @@ class LocalStorage:
             cursor = conn.cursor()
             cursor.execute(
                 '''
-                SELECT encrypted_private_key_pem, public_key_pem
+                SELECT encrypted_private_key_pem, public_key_pem, kdf_salt
                 FROM local_identity
                 WHERE username = ?
                 ''',

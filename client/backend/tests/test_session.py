@@ -82,20 +82,27 @@ def test_safety_number_e_estavel_entre_sessoes_e_muda_com_identidade():
 
 
 def test_safety_number_indisponivel_sem_identidades_permanentes():
-    alice, bob = SecureSession(), SecureSession()
-    alice.establish_session(bob.get_public_key())
+    alice_identity = _generate_identity()
+    bob_identity = _generate_identity()
+    alice = SecureSession()
+    bob = SecureSession(bob_identity[1])
+    bob_ephemeral_pem, bob_signature = bob.get_signed_public_key(bob_identity[0])
+    alice.establish_session(
+        bob_ephemeral_pem,
+        signature=bob_signature,
+        peer_identity_public_key_pem=bob_identity[1],
+    )
 
     with pytest.raises(RuntimeError, match="identidade permanentes"):
         alice.get_safety_number()
 
 
 def test_encerrar_sessao_descarta_chaves_em_memoria():
-    alice, bob = SecureSession(), SecureSession()
-    alice.establish_session(bob.get_public_key())
-    bob.establish_session(alice.get_public_key())
+    alice, bob = _establish_pair(_generate_identity(), _generate_identity())
     alice_protocol = alice.serpent
     alice_rotation_protocol = alice.key_rotations.get_protocol(
-        alice.key_rotations.current_epoch()
+        alice.key_rotations.current_epoch(),
+        direction=alice._send_direction,
     )
 
     alice.close()
@@ -112,14 +119,12 @@ def test_encerrar_sessao_descarta_chaves_em_memoria():
 
 
 def test_chave_de_sessao_antiga_nao_decifra_apos_novo_handshake():
-    alice, bob = SecureSession(), SecureSession()
-    alice.establish_session(bob.get_public_key())
-    bob.establish_session(alice.get_public_key())
+    alice_identity = _generate_identity()
+    bob_identity = _generate_identity()
+    alice, bob = _establish_pair(alice_identity, bob_identity)
     pacote_antigo = alice.encrypt("mensagem antiga")
 
-    alice_nova, bob_novo = SecureSession(), SecureSession()
-    alice_nova.establish_session(bob_novo.get_public_key())
-    bob_novo.establish_session(alice_nova.get_public_key())
+    alice_nova, bob_novo = _establish_pair(alice_identity, bob_identity)
 
     with pytest.raises(ValueError, match="HMAC"):
         bob_novo.decrypt(pacote_antigo)

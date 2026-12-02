@@ -272,3 +272,59 @@ def test_websocket_auth_and_offline_queue(client: TestClient, monkeypatch, tmp_p
         ws_alice.send_text(json.dumps(new_init))
         ws_alice.send_text(json.dumps({**envelope, "payload": "marker"}))
         assert json.loads(ws_bob.receive_text()) == new_init
+
+
+def test_audit_log_requires_authentication(client: TestClient):
+    anon = client.get("/audit-log")
+    assert anon.status_code == 401
+
+    token = client.post(
+        "/auth/register",
+        json={"username": "auditor", "password": "secret-password-123"},
+    ).json()["access_token"]
+
+    ok = client.get("/audit-log", headers={"Authorization": f"Bearer {token}"})
+    assert ok.status_code == 200
+    assert ok.json()["username"] == "auditor"
+
+
+def test_relay_cors_rejects_unknown_origin(client: TestClient):
+    blocked = client.get("/health", headers={"Origin": "http://evil.example"})
+    assert blocked.status_code == 200
+    assert "access-control-allow-origin" not in blocked.headers
+
+    allowed = client.get("/health", headers={"Origin": "http://127.0.0.1:5173"})
+    assert allowed.status_code == 200
+    assert allowed.headers.get("access-control-allow-origin") == "http://127.0.0.1:5173"
+
+
+def test_relay_audit_logs_do_not_expose_secrets_and_parse_skr1_iv(client: TestClient, capsys):
+    from server.audit import RelayAuditor
+
+    RelayAuditor._history.clear()
+    secret_login = "segredo-login-NAO-DEVE-APARECER-12345"
+
+    reg = client.post(
+        "/auth/register",
+        json={"username": "segura", "password": secret_login},
+    )
+    assert reg.status_code == 201
+    jwt_token = reg.json()["access_token"]
+
+    # Simula pacote no formato SKR1 (4B) + época (8B) + IV (16B) + cifra (16B) + HMAC (32B)
+    expected_iv = "aabbccddeeff00112233445566778899"
+    payload_hex = "534b5231" + (42).to_bytes(8, "big").hex() + expected_iv + ("11" * 16) + ("22" * 32)
+    RelayAuditor.log_envelope_in_transit(
+        {"type": "CHAT_MESSAGE", "from": "alice", "to": "bob", "payload": payload_hex},
+        delivered_online=True,
+    )
+
+    captured = capsys.readouterr()
+    history_text = json.dumps(RelayAuditor.get_history(), ensure_ascii=False)
+    all_logs = captured.out + captured.err + history_text
+
+    assert secret_login not in all_logs
+    assert jwt_token not in all_logs
+    assert "$argon2" not in all_logs
+    assert f"IV (16 bytes)       : {expected_iv}" in history_text
+    assert "época=42" in history_text

@@ -76,6 +76,7 @@ def test_fluxo_completo_de_comunicacao_da_api(tmp_path, monkeypatch):
     state.identity_public_key_pem = alice_id_pub_pem
     state.relay_websocket = fake_ws
     state.active_sessions.clear()
+    auth_headers = {"Authorization": f"Bearer {state.relay_jwt_token}"}
 
     # Bob (par remoto com sua própria Chave de Identidade e Sessão)
     bob_id_priv, bob_id_pub = id_mgr.generate_identity_key_pair()
@@ -86,7 +87,7 @@ def test_fluxo_completo_de_comunicacao_da_api(tmp_path, monkeypatch):
     # 2. Alice inicia o chat via API: POST /chat/start/bob
     # =========================================================================
     SecurityAuditor.log_step("TESTE", "Passo 1: Alice chama POST /chat/start/bob na API Local...")
-    res_start = client.post("/chat/start/bob")
+    res_start = client.post("/chat/start/bob", headers=auth_headers)
     assert res_start.status_code == 200
     assert res_start.json()["signed"] is True
 
@@ -120,7 +121,7 @@ def test_fluxo_completo_de_comunicacao_da_api(tmp_path, monkeypatch):
     assert alice_session.is_established
 
     # Reabrir o chat com uma sessão ativa não deve iniciar outro handshake.
-    res_start_again = client.post("/chat/start/bob")
+    res_start_again = client.post("/chat/start/bob", headers=auth_headers)
     assert res_start_again.status_code == 200
     assert res_start_again.json()["status"] == "Sessão E2EE já estabelecida."
     assert len(fake_ws.sent_envelopes) == 1
@@ -129,7 +130,7 @@ def test_fluxo_completo_de_comunicacao_da_api(tmp_path, monkeypatch):
     # 4. Alice consulta o Safety Number via API: GET /chat/safety-number/bob
     # =========================================================================
     SecurityAuditor.log_step("TESTE", "Passo 3: Alice consulta GET /chat/safety-number/bob...")
-    res_safety = client.get("/chat/safety-number/bob")
+    res_safety = client.get("/chat/safety-number/bob", headers=auth_headers)
     assert res_safety.status_code == 200
     alice_safety_number = res_safety.json()["safety_number"]
     assert alice_safety_number == bob_session.get_safety_number()
@@ -140,7 +141,7 @@ def test_fluxo_completo_de_comunicacao_da_api(tmp_path, monkeypatch):
     # =========================================================================
     SecurityAuditor.log_step("TESTE", "Passo 4: Alice chama POST /chat/send/bob com texto em claro...")
     texto_alice = "Olá Bob! Testando o envio pela rota HTTP da API Local!"
-    res_send = client.post("/chat/send/bob", json={"text": texto_alice})
+    res_send = client.post("/chat/send/bob", json={"text": texto_alice}, headers=auth_headers)
     assert res_send.status_code == 200
 
     # Inspeciona o pacote CHAT_MESSAGE que saiu pelo WebSocket para o Relé
@@ -169,7 +170,7 @@ def test_fluxo_completo_de_comunicacao_da_api(tmp_path, monkeypatch):
     LocalStorage("alice").save_message(contact_username="bob", is_sender=False, content=texto_recebido_alice)
 
     # Alice chama GET /chat/history/bob pela API
-    res_history = client.get("/chat/history/bob")
+    res_history = client.get("/chat/history/bob", headers=auth_headers)
     assert res_history.status_code == 200
     historico = res_history.json()["history"]
 
@@ -190,34 +191,54 @@ def test_novo_handshake_substitui_sessao_ativa(tmp_path, monkeypatch):
         async def send(self, raw_json):
             self.sent_envelopes.append(json.loads(raw_json))
 
+    id_mgr = IdentityKeyManager()
+    bob_id_priv, bob_id_pub = id_mgr.generate_identity_key_pair()
+    alice_id_priv, alice_id_pub = id_mgr.generate_identity_key_pair()
+    bob_id_pub_pem = id_mgr.export_public_key(bob_id_pub)
+    alice_id_pub_pem = id_mgr.export_public_key(alice_id_pub)
+
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(state, "username", "bob")
-    monkeypatch.setattr(state, "identity_private_key", None)
-    monkeypatch.setattr(state, "identity_public_key_pem", None)
+    monkeypatch.setattr(state, "identity_private_key", bob_id_priv)
+    monkeypatch.setattr(state, "identity_public_key_pem", bob_id_pub_pem.decode("utf-8"))
     monkeypatch.setattr(state, "active_sessions", {})
     monkeypatch.setattr(state, "pending_handshake_messages", {})
     monkeypatch.setattr(state, "pending_incoming_ciphertexts", {})
 
-    async def no_peer_identity(_):
-        return None
+    async def alice_peer_identity(_):
+        return alice_id_pub_pem
 
-    monkeypatch.setattr(relay_client, "fetch_and_pin_peer_identity_key", no_peer_identity)
+    monkeypatch.setattr(relay_client, "fetch_and_pin_peer_identity_key", alice_peer_identity)
 
-    old_bob_session, old_alice_session = SecureSession(), SecureSession()
-    old_bob_session.establish_session(old_alice_session.get_public_key())
-    old_alice_session.establish_session(old_bob_session.get_public_key())
+    old_bob_session = SecureSession(bob_id_pub_pem)
+    old_alice_session = SecureSession(alice_id_pub_pem)
+    old_alice_eph, old_alice_sig = old_alice_session.get_signed_public_key(alice_id_priv)
+    old_bob_eph, old_bob_sig = old_bob_session.get_signed_public_key(bob_id_priv)
+    old_bob_session.establish_session(
+        old_alice_eph, signature=old_alice_sig, peer_identity_public_key_pem=alice_id_pub_pem
+    )
+    old_alice_session.establish_session(
+        old_bob_eph, signature=old_bob_sig, peer_identity_public_key_pem=bob_id_pub_pem
+    )
     state.active_sessions["alice"] = old_bob_session
 
-    new_alice_session = SecureSession()
-    envelope = {"public_key": new_alice_session.get_public_key().decode("utf-8")}
+    new_alice_session = SecureSession(alice_id_pub_pem)
+    new_alice_eph, new_alice_sig = new_alice_session.get_signed_public_key(alice_id_priv)
+    envelope = {
+        "public_key": new_alice_eph.decode("utf-8"),
+        "signature": new_alice_sig.hex(),
+    }
     websocket = FakeWebSocket()
 
     try:
         asyncio.run(relay_client._handle_key_exchange_init(websocket, "alice", envelope))
 
         new_bob_session = state.active_sessions["alice"]
+        reply = websocket.sent_envelopes[0]
         new_alice_session.establish_session(
-            websocket.sent_envelopes[0]["public_key"].encode("utf-8")
+            reply["public_key"].encode("utf-8"),
+            signature=bytes.fromhex(reply["signature"]),
+            peer_identity_public_key_pem=bob_id_pub_pem,
         )
         assert old_bob_session.session_key is None
         assert new_bob_session.is_established

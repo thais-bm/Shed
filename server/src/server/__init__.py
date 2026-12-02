@@ -1,4 +1,5 @@
 import json
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import (
@@ -40,14 +41,29 @@ async def lifespan(_app: FastAPI):
     yield
 
 
+DEFAULT_ALLOWED_ORIGINS = [
+    "http://127.0.0.1:5173",
+    "http://127.0.0.1:5174",
+    "http://localhost:5173",
+    "http://localhost:5174",
+]
+
+
+def _get_allowed_origins() -> list[str]:
+    raw = os.getenv("SHED_ALLOWED_ORIGINS", "")
+    if not raw.strip():
+        return DEFAULT_ALLOWED_ORIGINS
+    return [origin.strip() for origin in raw.split(",") if origin.strip()]
+
+
 app = FastAPI(title="Shed Relay Server", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_get_allowed_origins(),
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "Accept"],
 )
 
 connections: dict[str, WebSocket] = {}
@@ -68,9 +84,11 @@ async def relay_health() -> dict[str, str]:
 
 
 @app.get("/audit-log", tags=["Status & Auditoria"])
-async def relay_audit_log() -> dict[str, list[dict]]:
+async def relay_audit_log(
+    current_user: str = Depends(get_current_user),
+) -> dict[str, object]:
     """Retorna o histórico de auditoria do Servidor Relé (visão da rede Zero-Knowledge)."""
-    return {"relay_audit_log": RelayAuditor.get_history()}
+    return {"username": current_user, "relay_audit_log": RelayAuditor.get_history()}
 
 
 # =============================================================================
@@ -116,7 +134,7 @@ async def register_user(
         "AUTH",
         f"Nova conta registrada no Relé: '{username}'",
         f"Recebido (relay_login_secret): fingerprint {RelayAuditor.fingerprint(payload.password)} (NÃO é a senha do usuário)\n"
-        f"Armazenado (hash Argon2)     : {pwd_hash[:40]}...\n"
+        "Armazenado                   : hash Argon2id (omitido dos logs)\n"
         f"Chave de Identidade Pública  : {id_preview}\n"
         "O Relé NUNCA recebe: a senha, a local_storage_key ou qualquer chave privada.",
     )
@@ -331,8 +349,15 @@ async def relay(
 ) -> None:
     username = username.strip().lower()
 
+    # Prioriza token no cabeçalho Authorization: Bearer (evita expor JWT em URLs e logs de acesso)
+    auth_header = websocket.headers.get("authorization", "")
+    header_token = None
+    if auth_header.lower().startswith("bearer "):
+        header_token = auth_header[7:].strip() or None
+    effective_token = header_token or token
+
     # Toda conexão exige um JWT válido emitido para uma conta registrada
-    token_username = verify_access_token(token) if token else None
+    token_username = verify_access_token(effective_token) if effective_token else None
     if token_username != username or db.get_user(username) is None:
         RelayAuditor.log_step(
             "WS",

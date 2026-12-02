@@ -1,4 +1,8 @@
 # client/backend/src/backend/local_auth.py
+import base64
+import json
+import secrets
+
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 
@@ -11,27 +15,63 @@ from .storage import LocalStorage
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/token", auto_error=False)
 
 
+def _extract_jwt_subject(token: str) -> str | None:
+    """Extrai o claim 'sub' apenas para diferenciar 403 (outro usuário) de 401 (token inválido)."""
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    try:
+        padded = parts[1] + "=" * (-len(parts[1]) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        sub = payload.get("sub")
+        return sub.strip().lower() if isinstance(sub, str) and sub.strip() else None
+    except Exception:
+        return None
+
+
 def require_authenticated_user(
     token: str | None = Depends(oauth2_scheme),
 ) -> str:
     """
-    Dependência que exige que o cliente local esteja autenticado e habilita
-    o cadeado / botão 'Authorize' no Swagger UI da API local.
+    Valida o Bearer token enviado na requisição e vincula ao usuário ativo desta instância local.
+    - Sem token: 401 Unauthorized
+    - Token de outro usuário: 403 Forbidden
+    - Token inválido/expirado ou instância sem login: 401 Unauthorized
     """
-    effective_token = token or state.relay_jwt_token
-    if not state.username or not effective_token:
+    if not token:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Nenhum usuário autenticado nesta instância local. Faça login no botão 'Authorize' ou em /auth/login.",
+            detail="Token de autenticação ausente. Envie o cabeçalho Authorization: Bearer <token>.",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    return state.username
+
+    if not state.username or not state.relay_jwt_token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Nenhum usuário autenticado nesta instância local. Faça login em /auth/login.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    if secrets.compare_digest(token, state.relay_jwt_token):
+        return state.username
+
+    token_subject = _extract_jwt_subject(token)
+    if token_subject is not None and token_subject != state.username:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Token pertence a outro usuário e não tem permissão nesta instância local.",
+        )
+
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Token de autenticação inválido ou expirado.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
 
 
 def get_relay_auth_headers(token: str | None = Depends(oauth2_scheme)) -> dict[str, str]:
     require_authenticated_user(token)
-    effective_token = state.relay_jwt_token or token
-    return {"Authorization": f"Bearer {effective_token}"}
+    return {"Authorization": f"Bearer {token}"}
 
 
 def _normalize_username(username: str) -> str:
@@ -60,9 +100,10 @@ async def register_local_account(payload: AuthCredentialsPayload) -> dict:
     """
     clean_username = _normalize_username(payload.username)
 
-    # 1. Split-Key Derivation
+    # 1. Split-Key Derivation com Argon2id + sal aleatório por usuário
+    kdf_salt = PasswordKeyDeriver.generate_salt()
     local_storage_key, relay_login_secret = PasswordKeyDeriver.derive_master_keys(
-        clean_username, payload.password
+        clean_username, payload.password, salt=kdf_salt
     )
 
     # 2. Gera par de Chaves de Identidade ECDSA
@@ -82,8 +123,10 @@ async def register_local_account(payload: AuthCredentialsPayload) -> dict:
         },
     )
 
-    # 4. Salva identidade cifrada no banco local e ativa em memória
-    LocalStorage(clean_username).save_my_identity(encrypted_priv_pem, pub_pem)
+    # 4. Salva identidade cifrada e sal do KDF no banco local e ativa em memória
+    LocalStorage(clean_username).save_my_identity(
+        encrypted_priv_pem, pub_pem, kdf_salt=kdf_salt
+    )
 
     state.clear_sessions()
     state.username = clean_username
@@ -99,17 +142,23 @@ async def register_local_account(payload: AuthCredentialsPayload) -> dict:
 async def perform_local_login(username: str, password: str) -> dict:
     """
     Fluxo unificado de login local (usado tanto por /auth/login quanto pelo botão Authorize do Swagger):
-    1. Executa Split-Key Derivation (HKDF-SHA256) localmente.
+    1. Carrega o sal aleatório da conta local e executa Split-Key Derivation (Argon2id + HKDF).
     2. Desbloqueia a Chave Privada de Identidade ECDSA no SQLite local.
     3. Autentica no Servidor Relé usando `relay_login_secret` e conecta ao WebSocket.
     """
     clean_username = _normalize_username(username)
 
-    local_storage_key, relay_login_secret = PasswordKeyDeriver.derive_master_keys(
-        clean_username, password
+    stored_identity = LocalStorage(clean_username).get_my_identity()
+    kdf_salt = (
+        stored_identity["kdf_salt"]
+        if stored_identity and stored_identity.get("kdf_salt")
+        else PasswordKeyDeriver.generate_salt()
     )
 
-    stored_identity = LocalStorage(clean_username).get_my_identity()
+    local_storage_key, relay_login_secret = PasswordKeyDeriver.derive_master_keys(
+        clean_username, password, salt=kdf_salt
+    )
+
     identity_private_key = None
     identity_public_key_pem = None
 
@@ -123,7 +172,7 @@ async def perform_local_login(username: str, password: str) -> dict:
         except Exception as exc:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Senha incorreta para desbloquear o cofre de identidade local.",
+                detail="Usuário ou senha incorretos.",
                 headers={"WWW-Authenticate": "Bearer"},
             ) from exc
 

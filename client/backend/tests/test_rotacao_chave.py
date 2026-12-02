@@ -1,7 +1,23 @@
 import pytest
 
+from backend.crypto import IdentityKeyManager
 from backend.key_rotations import KeyRotations
 from backend.session import SecureSession
+
+
+def _establish_signed_pair():
+    mgr = IdentityKeyManager()
+    alice_priv, alice_pub = mgr.generate_identity_key_pair()
+    bob_priv, bob_pub = mgr.generate_identity_key_pair()
+    alice_pub_pem = mgr.export_public_key(alice_pub)
+    bob_pub_pem = mgr.export_public_key(bob_pub)
+
+    alice, bob = SecureSession(alice_pub_pem), SecureSession(bob_pub_pem)
+    alice_eph, alice_sig = alice.get_signed_public_key(alice_priv)
+    bob_eph, bob_sig = bob.get_signed_public_key(bob_priv)
+    alice.establish_session(bob_eph, signature=bob_sig, peer_identity_public_key_pem=bob_pub_pem)
+    bob.establish_session(alice_eph, signature=alice_sig, peer_identity_public_key_pem=alice_pub_pem)
+    return alice, bob
 
 
 def test_epochs_derivam_protocolos_diferentes_e_reutilizam_cache():
@@ -18,9 +34,7 @@ def test_epochs_derivam_protocolos_diferentes_e_reutilizam_cache():
 
 
 def test_mensagem_decifra_com_a_epoca_de_envio_apos_rotacao(monkeypatch):
-    alice, bob = SecureSession(), SecureSession()
-    alice.establish_session(bob.get_public_key())
-    bob.establish_session(alice.get_public_key())
+    alice, bob = _establish_signed_pair()
 
     monkeypatch.setattr("backend.session.time.time", lambda: 5 * 3600 + 1)
     payload = alice.encrypt("mensagem enviada na época 5")
@@ -30,9 +44,7 @@ def test_mensagem_decifra_com_a_epoca_de_envio_apos_rotacao(monkeypatch):
 
 
 def test_alterar_epoca_do_pacote_invalida_hmac(monkeypatch):
-    alice, bob = SecureSession(), SecureSession()
-    alice.establish_session(bob.get_public_key())
-    bob.establish_session(alice.get_public_key())
+    alice, bob = _establish_signed_pair()
 
     monkeypatch.setattr("backend.session.time.time", lambda: 5 * 3600 + 1)
     payload = alice.encrypt("mensagem")

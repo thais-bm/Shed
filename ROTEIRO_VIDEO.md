@@ -1,27 +1,30 @@
-# 🎬 Roteiro do Vídeo – Shed (POC de mensageria E2EE)
+# 🎬 Roteiro do Vídeo – Shed (Trabalho 1 + Trabalho 2)
 
-> **Limite:** 30 min. **Alvo:** 28 min (2 min de folga).
-> **Pilar a enfatizar:** **confidencialidade**, demonstrada pelo algoritmo **Serpent-CBC + HMAC-SHA256** e por **todas as evidências de criação e compartilhamento de chaves**.
-> **Ideia central (repetir ao longo do vídeo):** *"O relé nunca vê texto em claro, nunca vê a senha e nunca vê uma chave privada."*
+> **Entrega:** até **04/12** — **somente 1 integrante** posta a atividade e **identifica todos os membros da equipe**.
+> **Limite:** **30 min** no máximo. **Alvo:** **27 min** (3 min de folga).
+> **Escopo unificado (fecha as 2 notas):**
+> - **Trabalho 1:** TODAS as funcionalidades da aplicação + **Confidencialidade** (algoritmo **Serpent-CBC + HMAC-SHA256**) + **TODAS as evidências de criação e compartilhamento das chaves**.
+> - **Trabalho 2:** TODAS as funcionalidades + **EVIDÊNCIAS** que validem os **3 pilares da Segurança da Informação**: **Confidencialidade**, **Integridade** e **Autenticidade** (além de controles bônus de Disponibilidade e declaração de Não-repúdio).
+>
+> **Frase-âncora (repetir ao longo do vídeo):** *"O relé nunca vê texto em claro, nunca vê a senha e nunca vê uma chave privada — e vamos provar cada pilar na tela."*
 
 ---
 
 ## 0. Como usar este documento
 
-- 📖 **Material de estudo da equipe:** antes de gravar, leiam [docs/COMO_FUNCIONA.md](docs/COMO_FUNCIONA.md) — lá está a explicação matemática e passo a passo de todo o sistema (equação da curva `SECP384R1`, ECDH, ECDSA, HKDF, Serpent-CBC, HMAC-SHA256, Encrypt-then-MAC e sequência completa de eventos).
-- Cada **Parte** tem um apresentador. Troque os nomes na tabela abaixo.
-- Cada parte tem: **objetivo**, **tela/preparação**, **passo a passo da demo**, **o que falar** (texto sugerido, adapte com suas palavras), **o que NÃO falar**, **perguntas prováveis da professora** e **transição** para a próxima parte.
-- Frases em *itálico* são sugestões de fala. Fale com naturalidade, sem decorar.
-- 💡 = dica de gravação. ⚠️ = cuidado.
+- 📖 **Material de apoio:** antes de gravar, revisem [docs/COMO_FUNCIONA.md](docs/COMO_FUNCIONA.md) e o [TODO.md](TODO.md) (todos os itens de **P0** e **P1 – Protocolo criptográfico** estão concluídos e cobertos por testes).
+- Cada **Parte** tem um apresentador — preencham os nomes na tabela abaixo.
+- Frases em *itálico* são sugestões de fala (falem com naturalidade, sem decorar).
+- 💡 = dica de gravação. ⚠️ = cuidado para não contradizer o código.
 
-| Parte | Tempo | Tema | Apresentador |
+| Parte | Tempo | Tema e Pilares Enfatizados | Apresentador |
 |---|---|---|---|
-| 1 | 0:00–4:00 | Abertura, slide de arquitetura e modelo de ameaça | _______ |
-| 2 | 4:00–9:30 | Cadastro e login: **criação das chaves** (Split-Key + identidade ECDSA) | _______ |
-| 3 | 9:30–15:30 | Amizades e primeira conversa: **compartilhamento das chaves** (handshake, TOFU, Safety Number) | _______ |
-| 4 | 15:30–21:00 | Mensagens: **Serpent + HMAC**, raio-X no relé, anti-replay e mensagens offline | _______ |
-| 5 | 21:00–26:00 | Persistência, ataques e defesas (testes), limitações | _______ |
-| 6 | 26:00–28:00 | Encerramento | (Apresentador 1) |
+| 1 | 0:00–3:30 | Abertura, equipe, arquitetura e mapa dos 3 pilares | _______ |
+| 2 | 3:30–8:30 | Cadastro, login e **criação das chaves** (Split-Key Argon2id + ECDSA + Auth real) | _______ |
+| 3 | 8:30–14:00 | Amizades e **compartilhamento das chaves** (ECDH + ECDSA obrigatório + TOFU + Safety Number) | _______ |
+| 4 | 14:00–19:30 | Mensagens (**Serpent-CBC + HMAC direcional + rotação**), raio-X, **Forward Secrecy** e fila offline | _______ |
+| 5 | 19:30–25:00 | **Evidências de ataques e defesas** (demo guiada via `pytest -s` + 88 testes), não-repúdio e limitações | _______ |
+| 6 | 25:00–27:00 | Encerramento e tabela final de evidências | (Apresentador 1) |
 
 ---
 
@@ -29,431 +32,278 @@
 
 ### 1.1 Ambiente limpo
 1. Apague os bancos de teste: `server/data/relay.db` e `client/backend/data/*.db`.
-2. Na raiz: `.\start-dev.ps1` (sobe relé 8000, cliente 1 em 8001, cliente 2 em 8002, frontends 5173 e 5174).
-3. Aguarde as 5 janelas abrirem. Se `npm`/`uv` reclamar, resolva **antes** de gravar.
+   - ⚠️ **Importante:** como o sal aleatório do Argon2id (`kdf_salt`) fica no banco local do cliente, **sempre apague os dois lados juntos** ao limpar o ambiente.
+2. Na raiz do projeto, execute: `.\start-dev.ps1` (sobe Relé `:8000` com `SHED_JWT_SECRET` gerado na hora, Cliente 1 `:8001`, Cliente 2 `:8002`, Frontend 1 `:5173` e Frontend 2 `:5174`).
+3. Aguarde as 5 janelas abrirem e confirme que o Relé e os clientes estão de pé.
 
 ### 1.2 Organização da tela
-- **Esquerda:** navegador com **2 janelas lado a lado** (Alice em `http://127.0.0.1:5173`, Bob em `http://127.0.0.1:5174`).
-- **Direita:** 3 terminais empilhados ou em abas grandes: **Relé**, **Cliente 1 (Alice)** e **Cliente 2 (Bob)**.
-- 💡 Fonte do terminal em 16–18 pt. Zoom do navegador em 110–125 %. Feche notificações, abas e favoritos.
-- 💡 Dê `cls` nos 3 terminais **logo antes** de começar cada parte, assim os logs da parte começam em tela limpa.
+- **Esquerda:** navegador com **2 janelas lado a lado** — **Alice** (`http://127.0.0.1:5173`) e **Bob** (`http://127.0.0.1:5174`).
+- **Direita:** 3 terminais visíveis — **Relé (:8000)**, **Cliente 1 – Alice (:8001)** e **Cliente 2 – Bob (:8002)**.
+- 💡 Fonte do terminal em 16–18 pt; zoom do navegador em 110–125%. Dê `cls`/`clear` nos terminais antes de começar cada parte.
 
-### 1.3 Arquivos abertos no editor (para mostrar código)
-`client/backend/src/backend/crypto.py`, `session.py`, `serpent_enc.py`, `relay_client.py`, `storage.py` e `server/src/server/__init__.py`.
+### 1.3 Arquivos abertos no editor (para mostrar só os trechos-chave)
+- `client/backend/src/backend/crypto.py` (Argon2id Split-Key + ECDSA + ECDH)
+- `client/backend/src/backend/serpent_enc.py` e `key_rotations.py` (Serpent-CBC + HMAC-SHA256 + chaves por época/direção)
+- `client/backend/src/backend/session.py` (assinatura obrigatória, anti-replay janela 64, Safety Number estável, Forward Secrecy)
+- `client/backend/src/backend/local_auth.py` (validação real de Bearer token 401/403)
+- `server/src/server/auth.py` (JWT sem padrão, Argon2id, Rate Limit 429)
 
-### 1.4 Ferramenta para abrir o SQLite
-Tenha o **DB Browser for SQLite** (ou similar) aberto com `client/backend/data/alice_history.db` para mostrar o cofre. Tabelas úteis: `local_identity`, `established_sessions`, `trusted_identities` e `messages`.
+### 1.4 Ferramenta para inspecionar o SQLite
+Tenha o **DB Browser for SQLite** (ou CLI `sqlite3`) pronto para abrir `client/backend/data/alice_history.db` (e `bob_history.db`):
+- `local_identity`: mostra `encrypted_private_key_pem` (cifrada, ilegível) e `kdf_salt` (16 bytes aleatórios — diferente entre Alice e Bob mesmo com a mesma senha).
+- `trusted_identities`: chave pública fixada via TOFU.
+- `messages`: histórico local.
+- **Ausência de `established_sessions`:** provar que nenhuma chave de sessão fica gravada em disco (**Forward Secrecy por sessão**).
 
-### 1.5 Como ler os terminais (explique isso no vídeo, é um ótimo ponto)
-Os logs têm **cabeçalhos de fase** em negrito e **fingerprints** curtos (ex.: `A1B2 C3D4 E5F6 0718`).
-- **Fingerprint** = primeiros 8 bytes do SHA-256 de uma chave. Serve para **comparar chaves entre terminais sem mostrar a chave**.
-- **Cores:** `[AUTH]` ciano, `[ECDSA]` vermelho, `[ECDH]` azul, `[HANDSHAKE]` amarelo, `[TOFU]` laranja, `[SERPENT]` verde, `[REPLAY]` magenta, `[STORAGE]` amarelo, `[E2EE-REDE]` verde (no relé).
-- **Cabeçalhos em ordem cronológica:** `CHAVES 1/4` Split-Key → `2/4` Identidade ECDSA → `3/4` Handshake → `4/4` Segredo compartilhado.
-
-### 1.6 Ensaio obrigatório
-Faça um ensaio completo antes. O **mesmo fluxo** foi testado por script (cadastro → amizade → mensagens → reinício do backend → mensagens): funcionou. Mas o ensaio na interface ainda precisa ser feito por vocês.
+### 1.5 Como ler os terminais (explique brevemente no vídeo)
+- **Fingerprints curtos** (8 bytes do SHA-256, ex.: `A1B2 C3D4 E5F6 0718`) permitem comparar chaves entre terminais **sem jamais imprimir uma chave bruta**.
+- **Logs sem segredos:** nem senha, nem hash Argon2, nem JWT (WebSocket agora autentica via cabeçalho `Authorization: Bearer`, fora da URL), nem chaves brutas, nem texto claro das mensagens aparecem nos logs!
+- **Fases em ordem cronológica:** `CHAVES 1/4` Split-Key Argon2id → `2/4` Identidade ECDSA → `3/4` Handshake ECDH assinado → `4/4` Segredo compartilhado.
 
 ---
 
 ## 2. Regras gerais de fala
 
 **Faça:**
-- Sempre diga **o quê**, **por quê** e **como provamos** (evidência na tela).
-- Aponte com o mouse para a linha do log que está explicando.
-- Use as mesmas palavras em todas as partes: *"chave pública", "chave privada", "chave efêmera", "chave de sessão", "fingerprint"*.
-- Admita limitações com naturalidade: isso mostra que entenderam o sistema.
+- Em cada demonstração, diga **qual pilar está sendo validado**, **o que acontece** e **qual é a evidência na tela**.
+- Aponte com o mouse para os fingerprints, IVs e status HTTP (`200`, `401`, `403`, `429`).
+- Seja transparente sobre as limitações (não-repúdio fora do escopo, metadados visíveis no relé, histórico local em texto claro).
 
 **Evite:**
-- Dizer *"é 100% seguro"* ou *"ninguém consegue quebrar"*.
-- Ler o código linha a linha. Mostre só o trecho que prova o ponto.
-- Dizer *"zero-knowledge"* sem explicar. Prefira: *"o relé não consegue ler o conteúdo"* (ele conhece **metadados**).
-- Improvisar correções ao vivo. Se algo travar, corte e regrave o trecho.
+- Dizer *"é 100% seguro"* ou *"inquebrável"*.
+- Falar que a sessão é persistida no SQLite (**não é mais!** Agora temos *Forward Secrecy por sessão*).
+- Falar que o Split-Key usa só HKDF (**agora usa Argon2id + sal aleatório + HKDF**).
+- Falar que o anti-replay não aceita fora de ordem (**agora usa janela deslizante de 64**).
 
 ---
 
-# PARTE 1 – Abertura, arquitetura e modelo de ameaça (0:00–4:00)
+# PARTE 1 – Abertura, Arquitetura e Mapa dos 3 Pilares (0:00–3:30)
 
-**Objetivo:** contextualizar, apresentar a arquitetura no slide e mostrar contra quem o sistema protege.
+**Objetivo:** apresentar a equipe, a arquitetura do Shed e como o sistema garante os **3 pilares** (Confidencialidade, Integridade e Autenticidade).
 
-**Tela:** slides (2 ou 3). Depois, o README rapidamente, se quiserem.
+### Slide 1 – Apresentação da Equipe e Contexto (≈0:45)
+- Identificar todos os integrantes da equipe.
+- *"O Shed é uma POC de mensageria com Criptografia de Ponta a Ponta (E2EE). Escolhemos a cifra de bloco **Serpent-256 em modo CBC** combinada com **HMAC-SHA256 (Encrypt-then-MAC)**."*
+- *"Neste vídeo único vamos mostrar todas as funcionalidades e provar com evidências ao vivo e testes automatizados: a criação e compartilhamento das chaves (Trabalho 1) e os 3 pilares — Confidencialidade, Integridade e Autenticidade (Trabalho 2)."*
 
-### Slide 1 – Contexto (≈0:45)
-**O que falar:**
-- *"O Shed é uma POC de mensageria com criptografia ponta a ponta. A professora pediu que escolhêssemos um algoritmo de criptografia para um sistema de mensageria. A nossa equipe escolheu o Serpent."*
-- *"O pilar do projeto é a confidencialidade: só quem conversa consegue ler as mensagens. Nem o servidor."*
-
-### Slide 2 – Arquitetura (≈1:45) ⭐
-Desenho sugerido: três caixas em linha.
-
+### Slide 2 – Arquitetura em 3 Camadas (≈1:15) ⭐
+```text
+[ Frontend React ] --HTTP + Bearer JWT--> [ API Local (FastAPI) ] --WS (Bearer) / HTTP--> [ Relé Central (FastAPI) ]
+  (sem chaves)                             gera chaves, assina,                            autentica (Argon2+JWT),
+                                           cifra e decifra                                 amizades e roteia cifras
+                                           SQLite local (cofre + TOFU)                     SQLite (contas, amigos, offline)
 ```
-[ Frontend React ] --HTTP--> [ API Local (Python/FastAPI) ] --WebSocket/HTTP--> [ Relé Central (FastAPI) ]
-   (navegador)               guarda as CHAVES, cifra e decifra                   só roteia pacotes cifrados
-                             SQLite local (cofre + histórico)                    SQLite: contas, amigos, fila offline
-```
+- *"Cada usuário roda a sua própria API Local (`:8001` para Alice, `:8002` para Bob). O navegador não toca em chaves privadas, e o Relé (`:8000`) só enxerga metadados, chaves públicas e pacotes cifrados."*
 
-**O que falar (um componente por vez):**
-1. *"O **Frontend React** só mostra a interface. Ele não tem nenhuma chave."*
-2. *"A **API Local** roda na máquina de cada usuário. É ela que gera as chaves, assina, cifra e decifra. As chaves privadas ficam aqui, num SQLite local."*
-3. *"O **Relé Central** é um servidor intermediário. Ele autentica usuários (Argon2 + JWT), controla quem é amigo de quem, roteia os pacotes e guarda mensagens para quem está offline. Mas ele só vê pacotes **cifrados**."*
-4. *"Cada usuário roda a sua própria API Local. Hoje na demo temos duas: Alice (porta 8001) e Bob (porta 8002)."*
+### Slide 3 – Mapa dos 3 Pilares + Evidências (≈1:30) ⭐
 
-💡 Mostre as **setas** do slide indicando por onde passa cada tipo de dado: senha nunca sai da API local; chave privada nunca sai da API local; só **chaves públicas** e **pacotes cifrados** passam pelo relé.
-
-### Slide 3 – Visão Geral do Fluxo Criptográfico (≈1:00) ⭐
-> **Dica pedagógica:** nos slides iniciais, mostre o **mapa geral das 4 etapas** em alto nível (1 minuto), e deixe a explicação detalhada (equação da curva, fórmula do HMAC, blocos do Serpent) para o exato momento em que cada apresentador for mostrar o código e o terminal nas Partes 2, 3 e 4. Assim a professora entende o todo logo no início sem ficar cansada com 10 minutos seguidos só de slide!
-
-```
-1. CADASTRO (Split-Key + ECDSA)   ──► Senha dividida via HKDF (metade local cifra SQLite, metade vai ao Relé p/ Argon2).
-                                      Gera par de Identidade ECDSA (SECP384R1).
-2. HANDSHAKE (ECDH + Assinatura)  ──► Troca chaves públicas efêmeras ECDH assinadas com ECDSA + fixação TOFU.
-                                      Ambos calculam o mesmo segredo (a·b·G) sem enviá-lo na rede!
-3. DERIVAÇÃO (HKDF-SHA256)        ──► Segredo ECDH gera a Chave de Sessão (256b) e se divide em enc_key + mac_key.
-4. MENSAGEM (Encrypt-then-MAC)    ──► Empacota {seq, ts, sid, texto} -> cifra com Serpent-CBC (IV 16B) -> assina com HMAC-SHA256.
-```
-
-### Slide 4 – Modelo de ameaça (≈1:00)
-Tabela no slide:
-
-| Ameaça | Como o Shed se defende |
-|---|---|
-| Relé curioso lendo mensagens | Cifragem ponta a ponta (Serpent). O relé não tem a chave |
-| Relé ou rede vazando senhas | Split-Key: o relé só recebe metade derivada da senha |
-| Alguém adulterando um pacote | HMAC-SHA256 (Encrypt-then-MAC) |
-| Atacante trocando chaves no handshake (MitM) | Assinatura ECDSA + TOFU + Safety Number |
-| Reenvio de pacote capturado (replay) | Contador `seq` + timestamp dentro do payload autenticado |
-
-**O que falar:** *"Para cada ameaça vamos mostrar uma evidência ao longo do vídeo."*
-
-**O que NÃO falar:**
-- Não prometa proteger contra *malware no computador do usuário* ou *roubo do dispositivo desbloqueado*. Está fora do escopo.
-- Não diga que protegemos metadados (quem fala com quem e quando). O relé **vê** isso.
-
-**Perguntas prováveis:**
-- *"Por que ter um relé e não P2P?"* → Simplicidade da POC: o relé resolve descoberta de usuários, usuários offline e NAT, e mesmo assim não lê o conteúdo.
-- *"Por que o Serpent?"* → *"Foi uma escolha da equipe: ele nos pareceu interessante."* Complemente com fatos: foi **finalista do concurso do AES**, usa **blocos de 128 bits** e chave de **256 bits**, tem **32 rodadas** (margem de segurança conservadora). Como CBC sozinho não autentica, adicionamos **HMAC-SHA256**.
-
-**Transição:** *"Vamos agora ver como as chaves são criadas, começando pelo cadastro."*
-
----
-
-# PARTE 2 – Cadastro e login: criação das chaves (4:00–9:30)
-
-**Objetivo:** provar que a senha e as chaves privadas nunca chegam ao relé.
-
-**Preparação:** `cls` nos 3 terminais. Navegador: janela da Alice na tela de cadastro.
-
-### Passo a passo da demo
-1. **Cadastrar `alice`** no navegador (senha de exemplo).
-2. Olhar o **terminal do Cliente 1 (Alice)**. Aparecem, em ordem:
-   - Cabeçalho **`CHAVES 1/4 - SPLIT-KEY DA SENHA (HKDF-SHA256)`**.
-   - Cabeçalho **`CHAVES 2/4 - IDENTIDADE PERMANENTE DA CONTA (ECDSA)`**.
-   - Logs `[STORAGE]` salvando a identidade no cofre.
-3. Olhar o **terminal do Relé**: cabeçalho **`REGISTRO DE CONTA 'alice' NO RELÉ`**.
-4. Abrir `crypto.py` e mostrar `PasswordKeyDeriver.derive_master_keys`.
-5. Abrir o SQLite `alice_history.db`, tabela `local_identity`: coluna `encrypted_private_key_pem` ilegível.
-6. **Cadastrar `bob`** no segundo navegador (rápido, sem explicar de novo).
-7. Mostrar o **login** (Sair e entrar de novo com `alice`) e comentar o log `Login validado via Argon2`.
-
-### O que falar
-
-**Split-Key (cabeçalho 1/4):**
-- *"A senha do usuário passa por um HKDF-SHA256 e vira duas chaves independentes de 32 bytes."*
-- *"A primeira é a `local_storage_key`: nunca sai do dispositivo e protege o cofre local. A segunda é o `relay_login_secret`: é a única coisa enviada ao relé para autenticar."*
-- *"Olhem os fingerprints: são diferentes. Não dá para derivar uma metade a partir da outra."* (aponte `D28D…` vs `39E8…`, os valores mudam a cada execução)
-- *"Repare que o log diz 'a senha nunca é enviada'. Provamos isso no terminal do relé a seguir."*
-
-**Identidade ECDSA (cabeçalho 2/4):**
-- *"Cada conta ganha um par de chaves de identidade na curva **SECP384R1**, de 384 bits. Ela serve para **assinar** e provar quem você é."*
-- *"A chave **privada** nunca sai da máquina: é salva no SQLite **cifrada com a `local_storage_key`**. A chave **pública** vai ao relé para os amigos consultarem."*
-- Mostre o fingerprint da chave pública e diga *"vamos ver esse mesmo valor no relé"*.
-
-**Terminal do relé (REGISTRO DE CONTA):** ⭐ principal evidência desta parte
-- *"O relé recebeu: o `relay_login_secret`, com fingerprint igual ao do cliente, e a chave pública de identidade, também com fingerprint igual."*
-- *"Ele guarda um **hash Argon2id** do segredo (parâmetros vistos no log: memória 64 MiB, 3 iterações, paralelismo 4). Mesmo que o banco do relé vaze, não há senha nem chave privada ali."*
-- *"O log do relé diz 'NUNCA recebe a senha, a local_storage_key ou chave privada'. E mostramos, comparando fingerprints, que isso é verdade."*
-
-**SQLite (cofre):**
-- *"Aqui está a chave privada no banco local. É um blob cifrado, ilegível sem a `local_storage_key`, que só existe se o usuário digitar a senha."*
-
-### O que NÃO falar
-- ⚠️ Não diga que a senha é *"impossível de quebrar"*. O Split-Key usa HKDF, que é rápido; ele separa as chaves, mas **não** é um KDF lento. A proteção do cofre depende da **força da senha**. (Se perguntarem: está como melhoria futura trocar por Argon2/scrypt também no lado local.)
-- Não mostre a senha de teste real de ninguém.
-- Não diga que o JWT é *"criptografia ponta a ponta"*. Ele só autentica a sessão com o relé.
-
-### Perguntas prováveis
-- *"Por que dividir a senha em duas?"* → Para o relé conseguir autenticar o usuário sem ter como abrir o cofre local. Se o relé for comprometido, o atacante tem só a metade de login.
-- *"Por que ECDSA e não RSA?"* → Chaves menores para o mesmo nível de segurança, assinatura rápida, e a mesma família de curvas do ECDH.
-- *"Onde ficam as chaves?"* → Só no SQLite local do usuário, a privada cifrada.
-- *"O que acontece se esquecer a senha?"* → Não há recuperação: sem a senha não há `local_storage_key`. É consequência do desenho.
-
-**Transição:** *"Com as contas criadas, vamos ver como dois usuários combinam uma chave de sessão sem nunca trocá-la pela rede."*
-
----
-
-# PARTE 3 – Amizades e primeira conversa: compartilhamento das chaves (9:30–15:30)
-
-**Objetivo:** mostrar o handshake ECDH assinado com ECDSA, o TOFU e a verificação do Safety Number.
-
-**Preparação:** `cls` nos 3 terminais. Alice e Bob logados, sem conversa.
-
-### Passo a passo da demo
-**Bloco A – Amizades (≈1:30)**
-1. Alice busca `bob` e envia pedido de amizade. Mostre o estado **"Pendente"**.
-2. Bob abre a aba de pedidos e **aceita**. (Mostre também **recusar** em um terceiro usuário, se quiserem demonstrar.)
-3. Aponte o log `[FRIENDS]` no relé.
-
-**Bloco B – Handshake (≈3:00) ⭐**
-4. Alice abre o chat com `bob` e **envia a primeira mensagem**. O handshake acontece sozinho.
-5. Pausar nos terminais e narrar, **nesta ordem**:
-   - **Cliente 1 (Alice):** `CHAVES 3/4 - HANDSHAKE COM 'bob'` → par de chaves **efêmeras ECDH** → chave exportada com fingerprint → **assinada com ECDSA** → `KEY_EXCHANGE_INIT enviado`.
-   - **Relé:** `INICIANDO troca de chaves` com o **mesmo fingerprint** da chave efêmera.
-   - **Cliente 2 (Bob):** `HANDSHAKE RECEBIDO DE 'alice'` → `TOFU`: identidade da Alice **fixada** → assinatura **ECDSA validada**.
-   - Bob responde com `KEY_EXCHANGE_REPLY`; o relé mostra `RESPONDENDO` com o fingerprint da chave efêmera do Bob.
-   - **Cliente 1** valida a assinatura da Bob e fixa a identidade dela.
-   - Ambos mostram `CHAVES 4/4 - SEGREDO COMPARTILHADO` e `SESSÃO E2EE ESTABELECIDA`.
-6. **Compare os fingerprints** entre os dois terminais: *chave de sessão*, `enc_key` e `mac_key` devem ser **idênticos**.
-
-**Bloco C – Safety Number (≈1:00)**
-7. Alice e Bob abrem o modal do **Safety Number**. Os 6 blocos de 5 dígitos são **iguais**.
-
-### O que falar
-
-**Amizades:**
-- *"Só amigos aceitos conversam. O relé só roteia mensagens entre amigos. Nesta POC não há conversa com desconhecidos; é uma decisão de escopo por conta do tempo."*
-
-**Handshake – explique em 5 frases:**
-1. *"A Alice gera uma chave **efêmera** ECDH, um par novo só para esta conversa."*
-2. *"Ela envia só a parte **pública**, **assinada** com a chave de identidade dela. Esse é o `KEY_EXCHANGE_INIT`."*
-3. *"O Bob busca a identidade pública da Alice no relé e **verifica a assinatura**. Se alguém trocasse a chave no meio do caminho, a assinatura não bateria."*
-4. *"O Bob responde com a chave efêmera dele, também assinada."*
-5. *"Cada lado combina **a sua privada com a pública do outro** (ECDH). O resultado é o mesmo nos dois lados e **nunca trafega pela rede**."*
-
-**Evidência-chave:** *"Olhem os fingerprints. A chave efêmera da Alice é a mesma no cliente e no relé. Mais adiante, a chave de sessão derivada é a mesma nos dois clientes, e o relé nunca a viu."*
-
-**HKDF:** *"O segredo bruto do ECDH não é usado diretamente. Passa por um HKDF-SHA256 e vira uma chave de sessão de 256 bits. Depois, outra derivação cria duas chaves filhas: `enc_key` para cifrar e `mac_key` para autenticar. Chaves separadas evitam reuso."*
-
-**TOFU (Trust On First Use):**
-- *"No **primeiro contato**, guardamos a identidade do contato no SQLite. Nas próximas vezes, se a identidade mudar, a conexão é bloqueada, com o alerta de possível MitM."*
-- *"O fingerprint fixado é igual ao que o contato mostrou no cadastro."*
-
-**Safety Number:**
-- *"O TOFU confia no relé no primeiro contato. Para fechar essa brecha, existe o **Safety Number**: um código de 6 blocos calculado a partir das chaves públicas das duas pontas. Se um atacante estivesse no meio, cada lado veria **um número diferente**. Os dois lados conferem por outro canal, por exemplo por telefone."*
-- Mostre os dois modais com o número igual.
-
-### O que NÃO falar
-- ⚠️ Não diga que o TOFU *"garante"* a identidade. Ele **protege contra mudanças depois** do primeiro contato; no primeiro contato a confiança está no relé, e o Safety Number cobre isso se for conferido.
-- Não diga que o Safety Number é conferido automaticamente. Ele depende do **usuário** comparar.
-- Não diga que o segredo ECDH *"é enviado"* ou *"trocado"*. É **calculado** nos dois lados.
-
-### Perguntas prováveis
-- *"O que é ECDH?"* → Acordo de chaves Diffie-Hellman em curvas elípticas: cada lado combina a sua privada com a pública do outro e chega ao mesmo segredo.
-- *"Por que chaves efêmeras?"* → Cada conversa usa um par novo, então a chave de sessão não depende da chave de identidade permanente.
-- *"Por que assinar com ECDSA se já tem ECDH?"* → ECDH sozinho **não autentica**; sem assinatura, um intermediário poderia se passar pelo outro (MitM).
-- *"E se o relé fosse malicioso?"* → Ele pode trocar chaves no **primeiro** contato, mas o Safety Number revelaria o ataque. Depois do primeiro contato, o TOFU bloquearia a troca.
-- *"Por que o handshake acontece uma vez só?"* → A sessão é guardada cifrada no SQLite e restaurada no login. Mostramos isso na Parte 5.
-
-**Transição:** *"Com a chave de sessão pronta, vamos ver como as mensagens são cifradas."*
-
----
-
-# PARTE 4 – Mensagens: Serpent + HMAC, raio-X no relé, anti-replay e offline (15:30–21:00)
-
-**Objetivo:** mostrar o algoritmo escolhido em ação e provar que o relé só vê dados cifrados.
-
-**Preparação:** `cls` nos 3 terminais. Arquivo `serpent_enc.py` aberto.
-
-### Passo a passo da demo
-**Bloco A – Algoritmo (≈1:30), com o código**
-1. Abra `serpent_enc.py`. Mostre `__init__` (HKDF → `enc_key` e `mac_key`), `encrypt_message` e `decrypt_message`.
-
-**Bloco B – Envio e recebimento (≈2:00) ⭐**
-2. Alice envia: **`Olá Bob, esta mensagem é secreta!`**
-3. **Terminal do Cliente 1:** `[REPLAY]` (cabeçalho `seq=…`) e `[SERPENT] CIFRANDO…` com IV, cifra, HMAC e tamanho total do pacote.
-4. **Terminal do Relé:** `E2EE-REDE: Mensagem cifrada atravessando o Servidor Relé!` Mostre `Texto limpo no Relé: [ILEGÍVEL…]`.
-5. **Terminal do Cliente 2 (Bob):** `DECIFRANDO`, `HMAC VÁLIDO…ANTES de decifrar`, `Mensagem decifrada`, `[REPLAY] seq=… ACEITO`.
-6. No navegador do Bob, a mensagem aparece. Bob responde (mostre o caminho de volta).
-
-**Bloco C – Mensagem offline (≈1:30)**
-7. Bob clica em **Sair** (logout).
-8. Alice envia 2 mensagens. No relé aparece que Bob está **OFFLINE** e que o pacote foi guardado na fila.
-9. Bob **entra de novo**. O relé mostra `Descarregando fila Store-and-Forward` e as mensagens chegam.
-
-### O que falar
-
-**Algoritmo:**
-- *"A cifra é o **Serpent em modo CBC**: bloco de 128 bits, chave de 256 bits, IV aleatório de 16 bytes **a cada mensagem**."*
-- *"Usamos **Encrypt-then-MAC**: primeiro cifra, depois calcula um **HMAC-SHA256** sobre `IV + cifra`. O destinatário verifica o HMAC **antes de decifrar**. Assim, um pacote adulterado é descartado sem sequer tocar na cifra."*
-- *"Duas chaves diferentes, derivadas por HKDF: uma só para cifrar, outra só para autenticar."*
-- Mostre o formato: **`IV (16 B) ‖ Cifra (N × 16 B) ‖ HMAC (32 B)`**.
-
-**Cabeçalho anti-replay:**
-- *"Antes de cifrar, o texto é embrulhado com um cabeçalho: `seq` (contador), `ts` (timestamp) e `sid` (identificador do remetente). Isso fica **dentro** da cifra e protegido pelo HMAC."*
-- *"Se alguém capturar um pacote e reenviar, o `seq` já foi usado e o destinatário rejeita. O `sid` impede que o pacote seja devolvido ao próprio remetente."*
-
-**Raio-X no relé:** ⭐ evidência principal da confidencialidade
-- *"Aqui está o que o relé enxerga: um IV, uma cifra e um HMAC. A linha final diz que o texto limpo é ilegível para ele, e é verdade: ele não tem a chave de sessão."*
-- *"O relé conhece **metadados**: quem fala com quem, quando e o tamanho do pacote. Isso não protegemos nesta POC."*
-
-**Offline:**
-- *"Se o destinatário está offline, o relé guarda o **pacote já cifrado** (Store-and-Forward). Quando ele volta, recebe e decifra. A fila nunca contém texto limpo."*
-
-### O que NÃO falar
-- ⚠️ Não diga que o histórico do chat é cifrado no disco. **Não é**: as mensagens ficam em texto claro no SQLite local (tabela `messages`). A cifragem protege o **tráfego e o relé**. Se perguntarem: é uma limitação conhecida, uma melhoria futura seria cifrar o histórico com a `local_storage_key`.
-- ⚠️ Não esconda que os logs de auditoria mostram texto decifrado no terminal do cliente. Diga: *"é um modo de auditoria da demonstração; em produção seria desligado."*
-- Não diga que o CBC *"garante integridade"*. Quem garante é o **HMAC**.
-- Não diga que o Serpent é *"mais seguro que o AES"*. Diga que é um **finalista do concurso do AES**, com margem de segurança conservadora.
-
-### Perguntas prováveis
-- *"Por que CBC e não GCM?"* → A biblioteca de Serpent que usamos oferece o modo CBC, que **não autentica** por si só. Por isso combinamos com HMAC-SHA256 (Encrypt-then-MAC), um padrão seguro. GCM seria uma alternativa futura.
-- *"Por que um IV aleatório por mensagem?"* → No CBC, repetir o IV com a mesma chave vaza padrões. Um IV novo por mensagem evita isso.
-- *"Por que verificar o HMAC antes de decifrar?"* → Evita ataques em que o atacante manda lixo para observar o comportamento da decifragem.
-- *"O que acontece se alguém alterar 1 bit?"* → O HMAC falha, o pacote é descartado e o log mostra `FALHA DE INTEGRIDADE` (mostramos no teste da Parte 5).
-
-**Transição:** *"Agora vamos ver o que acontece quando reiniciamos o sistema e quando alguém tenta atacar."*
-
----
-
-# PARTE 5 – Persistência, ataques e limitações (21:00–26:00)
-
-**Objetivo:** provar que o handshake é único, que o sistema resiste aos ataques previstos e ser honestos sobre os limites.
-
-**Preparação:** terminal extra em `client/backend` com o venv ativo. Ou use `.\.venv\Scripts\python -m pytest ...`.
-
-### Passo a passo da demo
-**Bloco A – Sessão persistida (≈1:30)**
-1. No SQLite, mostre `established_sessions`: coluna `encrypted_session_key` **ilegível**, e `send_seq`/`recv_seq` com os contadores.
-2. Feche o terminal do **Cliente 1 (Alice)** e suba de novo (`uv run uvicorn backend.api:app --host 127.0.0.1 --port 8001`). Faça **login** da Alice.
-3. Note no log: `1 sessão(ões) E2EE restaurada(s) do cofre local (sem necessidade de novo handshake)`.
-4. Envie mensagens nos dois sentidos: funcionam **sem novo handshake**. O Safety Number é o mesmo.
-
-**Bloco B – Ataques com os testes (≈2:30)**
-Rode, mostrando só a parte relevante da saída:
-
-| Ataque | Comando (pasta `client/backend`) | O que mostrar |
+| Pilar | Mecanismos no Shed | Evidências que vamos mostrar |
 |---|---|---|
-| MitM sem verificação | `.\.venv\Scripts\python -m pytest -s tests/test_session.py` | O atacante lê e altera, mas o **Safety Number diverge** |
-| MitM com identidade | `.\.venv\Scripts\python -m pytest -s tests/test_identity_and_split_key.py` | Assinatura falsa **recusada** |
-| Adulteração | `.\.venv\Scripts\python -m pytest -s tests/test_cyphertext.py` | HMAC rejeita 1 bit alterado |
-| Replay | `.\.venv\Scripts\python -m pytest -v tests/test_replay_protection.py` | Replay, fora de ordem, reflexão e timestamp futuro **rejeitados** |
-| Tudo | `.\.venv\Scripts\python -m pytest -q` | **21 testes** passando no cliente (+3 no servidor) |
+| **Confidencialidade** | **Serpent-256 CBC**, Split-Key com **Argon2id + sal aleatório**, **Forward Secrecy** por sessão, rotação por época, logs sem segredos | Raio-X no Relé (só `SKR1 + IV + cifra + HMAC`), cofre SQLite cifrado, zero segredos/plaintext nos logs, sessão antiga não decifra após logout |
+| **Integridade** | **Encrypt-then-MAC (HMAC-SHA256)** sobre `AAD (SKR1+época) + IV + cifra`, chaves independentes por direção, **anti-replay** (`seq`+`ts`+`sid` + janela deslizante de 64), **CORS restrito** | Teste alterando 1 bit no cabeçalho, no IV e na cifra rejeitado **antes** de decifrar; replay/reflexão bloqueados; origem CORS estranha rejeitada |
+| **Autenticidade** | **ECDSA SECP384R1** obrigatório no handshake ECDH, **TOFU**, **Safety Number estável**, **Argon2id + JWT** (sem segredo padrão), validação real de Bearer na API local e auditoria | Handshake sem assinatura ou MitM recusado; TOFU bloqueia troca de identidade; Safety Number igual nos 2 navegadores; API retorna `401` sem token e `403` para token de outro usuário |
 
-**Bloco C – Limitações (≈1:00)** (leia/mostre em slide)
+*Bônus de Disponibilidade:* Rate Limit em login/registro (`429`) + erro idêntico para usuário inexistente/senha errada.
+
+**Transição:** *"Vamos começar pela criação das chaves e autenticação no cadastro e login."*
+
+---
+
+# PARTE 2 – Cadastro, Login e Criação das Chaves (3:30–8:30)
+
+**Pilares:** Trabalho 1 (Criação das chaves) + **Confidencialidade** + **Autenticidade**.
+**Preparação:** terminais limpos (`cls`). Navegador da Alice na tela de cadastro.
+
+### Passo a passo da demo
+1. **Cadastrar `alice`** no navegador (`:5173`) com uma senha de exemplo (ex.: `SenhaDemo123!`).
+2. Mostrar no **terminal do Cliente 1 (Alice)**:
+   - **`CHAVES 1/4 - SPLIT-KEY DA SENHA (ARGON2ID + HKDF-SHA256)`**: mostrar o algoritmo (**Argon2id** 64 MiB, 3 iterações, 4 lanes, sal aleatório de 16 B) + fingerprints distintos de `local_storage_key` e `relay_login_secret`.
+   - **`CHAVES 2/4 - IDENTIDADE PERMANENTE DA CONTA (ECDSA)`**: curva `SECP384R1` (384 bits), fingerprint da chave pública, chave privada cifrada no SQLite.
+3. Mostrar no **terminal do Relé (`:8000`)**:
+   - **`REGISTRO DE CONTA 'alice' NO RELÉ`**: mesmo fingerprint do `relay_login_secret`, mesmo fingerprint da chave pública ECDSA, e **`Armazenado: hash Argon2id (omitido dos logs)`** — provando que o Relé **nunca recebe a senha** nem vaza o hash nos logs.
+   - Apontar também a linha do WebSocket: `"WebSocket /ws/alice" [accepted]` — **sem `?token=...` na URL**, pois o JWT vai no cabeçalho `Authorization: Bearer`.
+4. **Cadastrar `bob`** no navegador (`:5174`) usando **a mesma senha** (`SenhaDemo123!`).
+   - Mostrar no terminal do Bob que o fingerprint do sal e das chaves derivadas é **completamente diferente** do da Alice (prova do sal aleatório por conta!).
+5. Abrir rapidamente `crypto.py` (`PasswordKeyDeriver.derive_master_keys`) para mostrar o código do Argon2id + HKDF.
+6. Abrir o SQLite `alice_history.db` → tabela `local_identity`:
+   - Mostrar `encrypted_private_key_pem` (`-----BEGIN ENCRYPTED PRIVATE KEY-----`, ilegível sem a senha) e `kdf_salt` (16 bytes aleatórios).
+7. **Demonstrar Login, Logout e Autenticação real**:
+   - Na Alice, clicar em **Sair** e entrar de novo com senha errada → mostrar alerta de erro na interface.
+   - Entrar com a senha correta → login validado via Argon2id e novo JWT emitido.
+   - *(Opcional rápido no terminal)* Rodar 2 `curl` rápidos:
+     - `curl -i http://127.0.0.1:8001/friends` → **`401 Unauthorized`** (API local protegida!).
+     - `curl -i http://127.0.0.1:8000/audit-log` → **`401 Unauthorized`** (auditoria protegida!).
 
 ### O que falar
+- *"A senha mestre nunca sai da máquina. Primeiro ela passa por **Argon2id com sal aleatório de 16 bytes por usuário**, o que protege contra força bruta offline. Depois o HKDF separa em duas chaves independentes de 256 bits: `local_storage_key` para o cofre SQLite e `relay_login_secret` para autenticar no Relé."*
+- *"Mesmo cadastrando Alice e Bob com a mesma senha, os sais aleatórios geram derivações totalmente diferentes — acabamos de provar pelos fingerprints."*
+- *"No Relé, o segredo JWT não tem valor padrão no código: se `SHED_JWT_SECRET` não for configurado, o servidor recusa iniciar."*
 
-**Persistência:**
-- *"A sessão E2EE é salva no SQLite **cifrada com a `local_storage_key`**. Ao reiniciar e logar, ela é restaurada. O handshake acontece **uma única vez** por par de amigos."*
-- *"Os contadores anti-replay também são salvos. Assim, um replay depois de reiniciar continua sendo barrado."*
-
-**Ataques:**
-- *"No teste de MitM sem verificação, o atacante consegue ler e até adulterar a mensagem. É de propósito: mostra por que existem a assinatura e o Safety Number. A defesa é que os números divergem."*
-- *"Com a assinatura ECDSA, o handshake falso é recusado antes de qualquer sessão ser criada."*
-- *"No replay, o mesmo pacote só é aceito uma vez."*
-
-**Limitações (seja direto, é pontos a favor):**
-- *Sem forward secrecy contínuo: a chave de sessão não é renovada. Melhoria futura: rotação periódica ou ratchet.*
-- *Anti-replay com sequência estritamente crescente: não tolera entrega fora de ordem; uma janela deslizante resolveria.*
-- *O Split-Key usa HKDF: a proteção do cofre depende da força da senha. Melhoria: KDF lento (Argon2/scrypt) no cliente.*
-- *O histórico local fica em texto claro no SQLite.*
-- *O relé conhece metadados (quem, quando, tamanho).*
-- *Só conversa entre amigos aceitos: decisão de escopo da POC.*
-- *O Safety Number precisa ser conferido pelos usuários.*
-
-### O que NÃO falar
-- Não diga que persistir a chave de sessão é *"mais seguro"*. É uma troca: **conveniência** (um handshake só) versus **menos renovação de chave**. Declare isso como limitação.
-- Não minimize o MitM: diga que a **verificação do Safety Number é necessária**.
-
-### Perguntas prováveis
-- *"Por que não refazer o handshake sempre?"* → Seria mais seguro (forward secrecy), mas pioraria a experiência; ficou como melhoria futura.
-- *"E se o dispositivo for roubado?"* → Sem a senha, as chaves privadas e a sessão ficam cifradas. Com o dispositivo **desbloqueado**, não há proteção. Fora do escopo.
-
-**Transição:** *"Para fechar, um resumo do que provamos."*
+**Transição:** *"Com as identidades criadas e autenticadas, vamos ver como Alice e Bob viram amigos e compartilham a chave de sessão."*
 
 ---
 
-# PARTE 6 – Encerramento (26:00–28:00)
+# PARTE 3 – Amizades e Compartilhamento das Chaves (8:30–14:00)
 
-**Slide final – resumo (≈1:15):**
+**Pilares:** Trabalho 1 (Compartilhamento das chaves) + **Autenticidade**.
+**Preparação:** terminais limpos (`cls`). Alice e Bob logados.
 
-| Pergunta | Evidência |
-|---|---|
-| O relé lê as mensagens? | Não: raio-X mostra só IV + cifra + HMAC |
-| O relé tem a senha ou chaves privadas? | Não: só recebe a metade `relay_login_secret` e chaves públicas (fingerprints iguais) |
-| Como as chaves foram criadas? | Split-Key (HKDF) e ECDSA SECP384R1 |
-| Como foram compartilhadas? | ECDH efêmero assinado com ECDSA, com TOFU e Safety Number |
-| Como foram protegidas no disco? | Privada e sessão cifradas com `local_storage_key` |
-| E ataques? | HMAC (adulteração), ECDSA/Safety Number (MitM), `seq`/`ts`/`sid` (replay) |
+### Passo a passo da demo
+**Bloco A – Funcionalidades de Amizade e Interface (≈1:30)**
+1. Mostrar a alternância de **tema claro / escuro** na interface.
+2. Alice busca `bob` na barra de busca e envia pedido de amizade → mostrar o botão mudar para **"Pendente"**.
+3. Bob vê o pedido pendente na barra lateral e clica em **Aceitar** (mencionar também os botões de **Recusar** e que a remoção `DELETE /friends/{contato}` existe na API/Swagger e encerra a sessão E2EE).
+4. Mostrar o log `[FRIENDS]` no Relé (*Roteamento Friends-Only liberado*).
 
-**O que falar:**
-- *"Mostramos todas as funcionalidades: cadastro, login, amizades, chat, Safety Number, mensagens offline, restauração de sessão e proteções."*
-- *"Reforçando o pilar: a confidencialidade vem do Serpent-CBC com HMAC, e a confiança nas chaves vem de ECDH assinado com ECDSA, TOFU e Safety Number."*
-- *"Conhecemos as limitações e listamos melhorias futuras. Obrigado!"*
+**Bloco B – Handshake ECDH Assinado + TOFU (≈3:00) ⭐**
+5. Alice seleciona `bob` (dispara o handshake automático) e envia a primeira mensagem (ou clicar no contato já inicia `KEY_EXCHANGE_INIT`).
+6. Pausar e narrar a sequência nos 3 terminais:
+   - **Cliente 1 (Alice):** `CHAVES 3/4 - HANDSHAKE COM 'bob'` → gera par **efêmero ECDH** (`SECP384R1`) → **assina obrigatoriamente com ECDSA-SHA256** → envia `KEY_EXCHANGE_INIT`.
+   - **Relé:** `INICIANDO troca de chaves` com o **mesmo fingerprint** da chave efêmera da Alice e a assinatura ECDSA.
+   - **Cliente 2 (Bob):** consulta a chave de identidade pública da Alice no Relé → **`[TOFU]` fixa a identidade da Alice** no SQLite → **`[ECDSA]` valida a assinatura** → responde `KEY_EXCHANGE_REPLY` assinado.
+   - **Cliente 1 (Alice):** fixa a identidade do Bob (TOFU) e valida a assinatura ECDSA dele.
+   - **Ambos os clientes:** `CHAVES 4/4 - SEGREDO COMPARTILHADO` → **comparar os fingerprints da chave de sessão**: são **idênticos** nos dois clientes e **nunca apareceram no Relé**!
+   - Apontar também a linha no log: *"A chave de sessão permanece somente em memória; a chave privada ECDH efêmera foi descartada."*
 
----
+**Bloco C – Safety Number Estável (≈1:00)**
+7. Alice e Bob clicam em **"Ver Safety Number"**.
+8. Mostrar os **6 blocos de 5 dígitos idênticos** nas duas janelas.
 
-## 3. Checklist final de evidências (marque durante a revisão do vídeo)
+### O que falar
+- *"ECDH sozinho não garante autenticidade: um atacante no meio poderia trocar as chaves públicas. Por isso, todo handshake no Shed exige assinatura **ECDSA** com a chave de identidade permanente; qualquer pacote sem assinatura ou com assinatura inválida é recusado imediatamente."*
+- *"O **TOFU** fixa a identidade no primeiro contato (`trusted_identities` no SQLite) e bloqueia trocas futuras. Para cobrir o primeiro contato contra um Relé malicioso, o **Safety Number** é calculado a partir das identidades permanentes e conferido fora de banda — ele continua estável entre sessões legítimas e diverge se a identidade mudar."*
 
-**Criação das chaves**
-- [ ] Split-Key no terminal (`CHAVES 1/4`) com fingerprints diferentes para a chave local e a de login
-- [ ] Identidade ECDSA (`CHAVES 2/4`) com fingerprint da pública
-- [ ] Chave privada **cifrada** no SQLite (`local_identity`)
-- [ ] Registro no relé (fingerprints iguais aos do cliente) com hash Argon2
-
-**Compartilhamento das chaves**
-- [ ] Chave efêmera ECDH com **fingerprint igual** no cliente e no relé
-- [ ] Assinatura ECDSA gerada e **validada**
-- [ ] TOFU fixando a identidade (com fingerprint)
-- [ ] `CHAVES 4/4`: chave de sessão com **fingerprint igual** nos dois clientes; `enc_key` e `mac_key` iguais
-- [ ] Safety Number **igual** nos dois lados
-- [ ] Sessão salva cifrada e restaurada após reinício (sem novo handshake)
-
-**Confidencialidade**
-- [ ] Código do Serpent-CBC + HMAC (Encrypt-then-MAC)
-- [ ] Pacote no relé **sem texto legível**
-- [ ] HMAC verificado **antes** de decifrar
-- [ ] Mensagem offline guardada **cifrada** e entregue
-- [ ] Ataques: MitM, adulteração e replay (testes)
-
-**Funcionalidades (todas)**
-- [ ] Cadastro / Login / Sair
-- [ ] Busca de usuários
-- [ ] Pedido de amizade, **pendente**, aceitar e recusar
-- [ ] Chat com handshake automático
-- [ ] Modal do Safety Number
-- [ ] Mensagens offline
-- [ ] Tema claro/escuro e scroll de conversas
-
-> ℹ️ A remoção de amigo existe na API (`DELETE /friends/{contato}`), mas **não tem botão na interface**. Se quiserem mostrar, usem o Swagger do cliente em `http://127.0.0.1:8001/docs`. Ao remover, a sessão E2EE também é apagada.
+**Transição:** *"Agora com o canal autenticado, vamos ver o Serpent + HMAC em ação, o raio-X no Relé e o Forward Secrecy."*
 
 ---
 
-## 4. Plano B (se algo falhar durante a gravação)
-- **Relé não sobe:** verifique a porta 8000 livre e rode o `uv sync` do servidor.
-- **Handshake não completa:** confirme que os dois usuários são amigos aceitos e que os dois estão logados.
-- **Mensagem não chega:** confira nos terminais se aparece `Conectado ao Relé Central`. Se não, faça Sair/Entrar.
-- **Reinício do backend mudou a sessão:** apague os bancos e recomece a gravação da parte.
-- **Último recurso:** mostre a saída do `pytest` com os testes passando e use o log do ensaio.
+# PARTE 4 – Mensagens: Serpent-CBC + HMAC, Raio-X, Forward Secrecy e Offline (14:00–19:30)
+
+**Pilares:** Trabalho 1 (Algoritmo Serpent) + **Confidencialidade** + **Integridade**.
+**Preparação:** terminais limpos (`cls`). Arquivos `serpent_enc.py` e `key_rotations.py` abertos.
+
+### Passo a passo da demo
+**Bloco A – Código do Algoritmo (≈1:15)**
+1. Mostrar rapidamente em `serpent_enc.py` + `key_rotations.py`:
+   - Derivação de chaves por **época de rotação** e por **direção** (`Alice->Bob` usa `enc_key`/`mac_key` totalmente diferentes de `Bob->Alice`).
+   - Formato do pacote na rede:
+     **`Cabeçalho SKR1 + época (12 B) ‖ IV aleatório (16 B) ‖ Cifra Serpent-CBC (N × 16 B) ‖ HMAC-SHA256 (32 B)`**
+   - `decrypt_message`: valida o `HMAC-SHA256` sobre `AAD (SKR1+época) + IV + cifra` em tempo constante **antes** de chamar `serpent_cbc_decrypt`.
+
+**Bloco B – Mensagens ao vivo + Raio-X no Relé + Logs sem segredos (≈2:00) ⭐**
+2. Alice envia: **`Olá Bob, teste confidencial com Serpent!`**
+3. **Terminal da Alice:** `[REPLAY]` (`seq=1`, `ts`, `sid` dentro do texto cifrado) + `[SERPENT] CIFRANDO` mostrando o **IV aleatório (16 B)**, a cifra e o HMAC.
+4. **Terminal do Relé:** `E2EE-REDE: Mensagem cifrada atravessando o Servidor Relé!`
+   - ⭐ **Apontar com o mouse:** `Cabeçalho (SKR1+época)`, o **`IV (16 bytes)` é IDÊNTICO ao do terminal da Alice**, e `Texto limpo no Relé: [ILEGÍVEL]`.
+5. **Terminal do Bob:** `HMAC VÁLIDO ANTES de decifrar`, `Payload decifrado (conteúdo omitido dos logs por confidencialidade)` e `[REPLAY] seq=1 ACEITO`.
+   - ⭐ **Evidência P0 (Sem segredos nos logs):** destacar que o texto *"Olá Bob, teste confidencial com Serpent!"* aparece **apenas na interface do chat**, e em **nenhum dos 3 terminais**!
+6. Bob responde para Alice (e envie algumas mensagens rápidas se quiser mostrar o **scroll da conversa**).
+
+**Bloco C – Forward Secrecy por Sessão + Safety Number Estável (≈1:30) ⭐**
+7. Mostrar no DB Browser (`alice_history.db`) que **não existe tabela `established_sessions`** — nenhuma chave de sessão é gravada em disco.
+8. Bob clica em **Sair** (logout) e faz **Login novamente**.
+9. Bob envia nova mensagem para Alice:
+   - Nos terminais, ocorre automaticamente um **novo handshake efêmero ECDH** com uma **nova chave de sessão** (fingerprint diferente!).
+   - Abrir o **Safety Number** nos dois navegadores: continua **exatamente o mesmo** (porque depende das identidades permanentes, não das chaves efêmeras!).
+   - Explicar: *"Se alguém tivesse gravado o tráfego da sessão anterior e hoje invadisse a máquina, não existe chave em disco capaz de decifrar as mensagens antigas."*
+
+**Bloco D – Fila Offline / Store-and-Forward (≈0:45)**
+10. Demonstrar o fluxo de fila offline implementado pela equipe (ou, com Bob offline **antes** de estabelecer sessão, Alice enviar mensagem e o Relé mostrar `GUARDADO NA FILA OFFLINE` com pacote cifrado / `KEY_EXCHANGE_INIT`).
+    - ⚠️ **Nota técnica importante (não errar ao vivo!):** por causa do **Forward Secrecy por sessão**, se Bob fizer *logout* (descartando a sessão em memória) enquanto Alice ainda manda pacotes cifrados na sessão antiga, esses pacotes **não podem** ser decifrados numa sessão nova — cite isso como trade-off consciente de segurança (Forward Secrecy sem ratchet assíncrono / X3DH, que fica como trabalho futuro).
+
+**Transição:** *"Agora vamos provar, com ataques simulados e testes automatizados, que o sistema realmente rejeita cada violação dos 3 pilares."*
 
 ---
 
-## 5. Glossário rápido (para consulta durante as perguntas)
+# PARTE 5 – Evidências de Ataques, Testes Automatizados e Limitações (19:30–25:00)
 
-| Termo | Explicação curta |
-|---|---|
-| **Split-Key** | A senha vira duas chaves: uma local (cofre) e uma para o relé (login) |
-| **HKDF** | Função que deriva chaves a partir de um segredo; aqui, SHA-256 |
-| **ECDSA** | Assinatura digital com curvas elípticas (identidade) |
-| **ECDH** | Acordo de chaves com curvas elípticas (chave de sessão) |
-| **SECP384R1** | Curva NIST de 384 bits usada em ECDSA e ECDH |
-| **Chave efêmera** | Par ECDH criado só para uma sessão |
-| **TOFU** | Fixa a identidade no primeiro contato e bloqueia mudanças depois |
-| **Safety Number** | Código para conferir, por outro canal, que não há MitM |
-| **Serpent-CBC** | Cifra de bloco Serpent (128 bits, chave de 256) em encadeamento de blocos |
-| **HMAC-SHA256** | Lacre de integridade e autenticidade do pacote |
-| **Encrypt-then-MAC** | Cifra primeiro, autentica depois; verifica antes de decifrar |
-| **Argon2id** | Hash de senha lento, usado pelo relé |
-| **JWT** | Token de sessão com o relé (autenticação, não é cifragem de mensagens) |
-| **Store-and-Forward** | Relé guarda o pacote cifrado até o destinatário voltar |
-| **Replay** | Reenvio de um pacote capturado |
-| **Fingerprint** | 8 bytes do SHA-256 de uma chave, para comparar sem mostrá-la |
-| **Metadados** | Quem fala com quem, quando e quanto; o relé os conhece |
+**Objetivo:** apresentar provas objetivas e reproduzíveis para cada pilar (Confidencialidade, Integridade, Autenticidade + Disponibilidade).
+
+**Preparação:** um terminal limpo na raiz do projeto.
+
+### Bloco A – Demo guiada por pilar via terminal (`test_demo_pilares.py`) + Suítes completas (≈3:30) ⭐
+
+Rode primeiro o script didático [test_demo_pilares.py](client/backend/tests/test_demo_pilares.py) — ele executa o código real do Shed passo a passo com banners coloridos no terminal (você pode rodar tudo de uma vez **ou** um bloco por vez com `-k`):
+
+```bash
+# Windows PowerShell (a partir da raiz do projeto)
+# Rodar um bloco por vez (ótimo para ir narrando sem rolar muita tela):
+client\backend\.venv\Scripts\python -m pytest -s client\backend\tests\test_demo_pilares.py -k chaves
+client\backend\.venv\Scripts\python -m pytest -s client\backend\tests\test_demo_pilares.py -k confidencialidade
+client\backend\.venv\Scripts\python -m pytest -s client\backend\tests\test_demo_pilares.py -k integridade
+client\backend\.venv\Scripts\python -m pytest -s client\backend\tests\test_demo_pilares.py -k autenticidade
+
+# Ou todos os 4 blocos em sequência (~1 segundo):
+client\backend\.venv\Scripts\python -m pytest -s client\backend\tests\test_demo_pilares.py
+```
+
+O que apontar em cada bloco no terminal:
+- **`-k chaves` (Trabalho 1):** mesma senha gera sais e chaves Argon2id distintas; cofre SQLite abre com senha certa e rejeita errada; chave de sessão ECDH idêntica nos dois lados sem trafegar; Safety Number igual.
+- **`-k confidencialidade`:** raio-X `SKR1+época | IV | Cifra | HMAC` sem texto claro; rotação por época (`5` vs `6`); Forward Secrecy (chaves zeradas, sem `established_sessions`, nova sessão rejeita pacote antigo); zero vazamento nos logs.
+- **`-k integridade`:** chaves direcionais (`Alice->Bob != Bob->Alice`); 1 bit alterado em `Cabeçalho`, `IV` e `Cifra` rejeitado pelo HMAC **antes** de `serpent_cbc_decrypt` ser chamado; anti-replay (janela de 64, duplicata, reflexão e timestamp futuro); CORS bloqueando `http://evil.example`.
+- **`-k autenticidade`:** handshake sem assinatura recusado; MitM barrado por ECDSA; MitM no 1º contato detectado pela divergência do Safety Number; TOFU bloqueando troca de identidade; Safety Number estável entre sessões; API local retornando `401` (anônimo) e `403` (token de outro usuário).
+
+Em seguida, rode o resumo das 3 suítes completas (**88 testes passando**):
+
+```bash
+client\backend\.venv\Scripts\python -m pytest -q client\backend\tests
+server\.venv\Scripts\python -m pytest -v server\tests
+npm --prefix client\frontend test -- --run
+```
+
+Destacar nos testes do **Servidor Relé** (`13 passed`) e **Frontend** (`7 passed`):
+- **Autenticidade / Confidencialidade:** `test_server_startup_requires_a_secure_jwt_secret`, `test_audit_log_requires_authentication`, `test_relay_audit_logs_do_not_expose_secrets_and_parse_skr1_iv`.
+- **Integridade:** `test_relay_cors_rejects_unknown_origin`.
+- **Disponibilidade (bônus):** `test_login_uses_same_error_for_unknown_user_and_wrong_password` e `test_login_and_oauth_token_share_ip_and_username_limits` (`429`).
+- **Frontend:** envio automático de `Authorization: Bearer`, tratamento de erro de login e diálogo de Safety Number.
+
+### Bloco B – Não-Repúdio e Limitações Declaradas (≈1:30)
+Mostrar em um slide curto (demonstra maturidade técnica):
+- **Não-repúdio (decisão explícita — Opção B):** *Fora do escopo desta POC.* O `HMAC-SHA256` usa chave compartilhada entre Alice e Bob; ele autentica o canal entre os dois, mas não serve como prova jurídica de autoria para terceiros (para isso seria necessário assinar cada mensagem com ECDSA).
+- **Limitações conhecidas e trabalhos futuros:**
+  1. **Protocolo customizado:** Serpent-CBC + HMAC foi escolha acadêmica da equipe; em produção prefere-se um AEAD padronizado (ex.: AES-GCM ou ChaCha20-Poly1305) e protocolo auditado (Signal/Double Ratchet).
+  2. **Forward secrecy por sessão (não por mensagem):** um ratchet completo (Double Ratchet) com pré-chaves (X3DH) resolveria tanto forward secrecy por mensagem quanto entrega offline após logout.
+  3. **Histórico local (`messages`) em texto claro no SQLite:** a cifragem protege o trânsito, o Relé e o cofre da chave privada; cifrar o histórico em repouso com `local_storage_key` é melhoria futura.
+  4. **Metadados no Relé:** o Relé ainda enxerga quem conversa com quem, horários e tamanho dos pacotes.
+  5. **Transporte TLS/WSS em produção:** em ambiente local de apresentação rodamos em `127.0.0.1` sem certificado TLS; em produção seria obrigatório HTTPS/WSS.
+
+**Transição:** *"Para encerrar, um resumo conectando cada requisito da disciplina às evidências que mostramos."*
+
+---
+
+# PARTE 6 – Encerramento (25:00–27:00)
+
+### Slide Final – Resumo das Evidências (≈1:30)
+
+| Requisito / Pilar | O que implementamos | Evidência mostrada no vídeo |
+|---|---|---|
+| **Trabalho 1 – Criação das chaves** | Split-Key (**Argon2id** + sal aleatório 16 B + HKDF) e Identidade **ECDSA SECP384R1** | `CHAVES 1/4` e `2/4`, fingerprints distintos para mesma senha, SQLite `local_identity` cifrado + `kdf_salt` |
+| **Trabalho 1 – Compartilhamento** | **ECDH efêmero** assinado com **ECDSA**, **TOFU** e **Safety Number** | `CHAVES 3/4` e `4/4`, fingerprints iguais nos clientes e ausentes no Relé, Safety Number igual nos 2 navegadores |
+| **Confidencialidade** | **Serpent-256 CBC**, chaves por época/direção, **Forward Secrecy**, logs sem segredos | Raio-X no Relé (IV idêntico, cifra ilegível), zero texto/senha/JWT nos logs, sessão antiga não decifra após logout |
+| **Integridade** | **Encrypt-then-MAC (HMAC-SHA256)** sobre `AAD+IV+cifra`, **anti-replay** janela 64, **CORS restrito** | Teste de 1 bit alterado rejeitado antes de decifrar (`header`/`iv`/`ciphertext`), replay rejeitado, CORS bloqueando origem externa |
+| **Autenticidade** | **ECDSA obrigatório** no handshake, **TOFU**, **Safety Number estável**, **Argon2 + JWT** (sem padrão), Bearer real na API local e auditoria | Handshake sem assinatura/MitM recusado, TOFU bloqueia troca, rotas retornam `401`/`403`, startup falha sem `SHED_JWT_SECRET` |
+| **Bônus & Limitações** | Rate limit (`429`), erro idêntico no login, **Não-repúdio** declarado fora do escopo | Testes do Relé + declaração explícita das limitações |
+
+- Fechar agradecendo e reforçando os nomes da equipe.
+
+---
+
+## 3. Checklist Final de Conferência (antes de subir o vídeo até 04/12)
+
+- [ ] **Duração total ≤ 30 minutos**
+- [ ] **Identificação de todos os integrantes** na postagem e no início do vídeo (apenas 1 integrante posta)
+- [ ] **Todas as funcionalidades mostradas:** cadastro, login, logout, busca, pedido pendente, aceitar/recusar (e mencionar remover), chat bidirecional, scroll, tema claro/escuro, modal Safety Number, fila offline
+- [ ] **Criação das chaves (T1):** Argon2id + sal aleatório diferente para mesma senha + chave privada cifrada no SQLite + Relé sem senha e sem hash nos logs
+- [ ] **Compartilhamento das chaves (T1):** ECDH efêmero + assinatura ECDSA obrigatória + TOFU + chave de sessão igual nos 2 clientes + Safety Number igual nos 2 navegadores
+- [ ] **Confidencialidade (T2):** código Serpent-CBC + raio-X no Relé (IV batendo com cliente, sem plaintext) + zero segredos/JWT/plaintext nos 3 terminais + Forward Secrecy (sem `established_sessions` no SQLite)
+- [ ] **Integridade (T2):** Encrypt-then-MAC (chaves por direção, 1 bit alterado em `header`/`iv`/`ciphertext` rejeitado antes de decifrar) + anti-replay (janela 64, reflexão, timestamp) + CORS restrito
+- [ ] **Autenticidade (T2):** handshake sem assinatura/MitM recusado + TOFU + Safety Number estável entre sessões + API local e `/audit-log` retornando `401`/`403` + `SHED_JWT_SECRET` obrigatório
+- [ ] **Não-repúdio e limitações** declarados explicitamente
+
+---
+
+## 4. Plano B (se algo travar na gravação)
+- **Relé não sobe:** confirme `SHED_JWT_SECRET` com ≥ 32 caracteres (o `start-dev.ps1` gera automaticamente) e porta `8000` livre.
+- **Erro `401` após reiniciar o Relé:** o `start-dev.ps1` gera um segredo JWT novo a cada execução; faça **Sair** e **Entrar** novamente no navegador.
+- **Login falha após apagar só um banco:** apague `server/data/relay.db` **e** `client/backend/data/*.db` juntos e cadastre novamente.
+- **Último recurso em uma etapa:** mostre a demo guiada `pytest -s tests/test_demo_pilares.py` e os **88 testes automatizados passando** (`68` cliente + `13` servidor + `7` frontend), que cobrem todos os fluxos e ataques.

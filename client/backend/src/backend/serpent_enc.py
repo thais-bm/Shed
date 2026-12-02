@@ -111,7 +111,7 @@ class SerpentProtocol:
             SecurityAuditor.log_step(
                 "SERPENT",
                 "Mensagem decifrada com sucesso.",
-                f"Conteúdo extraído (cabeçalho anti-replay + texto): {msg}",
+                f"Payload decifrado ({len(plaintext_bytes)} bytes; conteúdo omitido dos logs por confidencialidade).",
             )
         return msg
 

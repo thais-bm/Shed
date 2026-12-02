@@ -13,14 +13,14 @@ Há controles importantes implementados, mas a aplicação ainda **não deve ser
 ## 🟢 1. Controles já presentes (base parcial, não conclusão de segurança)
 
 ### Criptografia & Segurança Central (`client/backend/src/backend/`)
-- [x] **Split-Key Password Derivation (`crypto.py`)**:
-  - A senha é dividida via `HKDF-SHA256` em `local_storage_key` e `relay_login_secret`; a senha mestre não é enviada ao relé. HKDF é rápido e o sal atual deriva do nome do usuário, portanto ainda falta resistência adequada a ataques offline (P0).
-- [x] **ECDHManager & IdentityKeyManager (`crypto.py`)**:
+- [x] **Split-Key Password Derivation (`crypto.py`, `storage.py`, `local_auth.py`)**:
+  - A senha passa por **Argon2id** (64 MiB, 3 iterações, 4 lanes) com sal aleatório de 16 bytes por usuário e depois é dividida via `HKDF-SHA256` em `local_storage_key` e `relay_login_secret`; a senha mestre não é enviada ao relé.
+- [x] **ECDHManager & IdentityKeyManager (`crypto.py`, `session.py`, `relay_client.py`)**:
   - Chaves de identidade permanentes `ECDSA` e chaves efêmeras de sessão `ECDH` na curva NIST `SECP384R1`.
-  - Há assinatura ECDSA-SHA256 no handshake quando a identidade está disponível; a exigência universal e a rejeição de handshakes sem assinatura ainda precisam ser garantidas (P1).
-- [x] **SerpentProtocol (`serpent_enc.py`)**:
-  - Derivação de chaves separadas (`enc_key` e `mac_key` de 256 bits) via `HKDF-SHA256`.
-  - Cifragem simétrica Serpent em modo CBC com IV aleatório de 16 bytes e autenticação `HMAC-SHA256` (*Encrypt-then-MAC*).
+  - Assinatura ECDSA-SHA256 obrigatória em todo handshake; handshakes sem chave de identidade ou sem assinatura válida são rejeitados.
+- [x] **SerpentProtocol (`serpent_enc.py`, `key_rotations.py`, `session.py`)**:
+  - Derivação de chaves separadas (`enc_key` e `mac_key` de 256 bits) por época e por direção (`remetente->destinatário`) via `HKDF-SHA256`.
+  - Cifragem simétrica Serpent em modo CBC com IV aleatório de 16 bytes e autenticação `HMAC-SHA256` sobre `AAD (SKR1+época) + IV + cifra` (*Encrypt-then-MAC*) verificada em tempo constante antes de decifrar.
 - [x] **Safety Number (`session.py`)**:
   - Gera 6 blocos de 5 dígitos a partir das chaves públicas permanentes de identidade para comparação manual fora de banda; TOFU bloqueia automaticamente a substituição de uma identidade já fixada.
 
@@ -70,16 +70,16 @@ Cada item indica o pilar atendido e um teste de aceite curto, que pode virar evi
 - [x] **Segredo JWT sem valor padrão** (Autenticidade, Confidencialidade)
   - Ler o segredo de variável de ambiente; recusar iniciar se ausente ou igual ao valor de desenvolvimento.
   - Aceite: subir o servidor sem o segredo falha com erro claro.
-- [ ] **Senha com KDF forte** (Confidencialidade)
+- [x] **Senha com KDF forte** (Confidencialidade)
   - Trocar HKDF por Argon2id (ou scrypt/PBKDF2 com custo alto), com sal aleatório por usuário.
   - Aceite: dois usuários com a mesma senha geram hashes diferentes; verificação correta aceita, errada rejeita.
-- [ ] **Autenticação real na API local e nas rotas de auditoria** (Autenticidade, Confidencialidade)
+- [x] **Autenticação real na API local e nas rotas de auditoria** (Autenticidade, Confidencialidade)
   - Validar o bearer token e vinculá-lo ao usuário; sem token, 401; token de outro usuário, 403.
   - Aceite: teste chamando cada rota como anônimo e como outro usuário.
-- [ ] **CORS restrito** (Integridade)
+- [x] **CORS restrito** (Integridade)
   - Permitir só a origem exata da aplicação; revisar `allow_credentials`.
   - Aceite: requisição com `Origin` estranha não recebe cabeçalhos CORS.
-- [ ] **Sem segredos nos logs** (Confidencialidade)
+- [x] **Sem segredos nos logs** (Confidencialidade)
   - Não registrar senha, hash, chaves, tokens nem texto claro das mensagens; auditoria só com evento e metadado.
   - Aceite: rodar um fluxo completo (registro, login, mensagem) e buscar nos logs por senha, chave e texto da mensagem: nada encontrado.
 - [x] **Rate limit em login e registro** (Disponibilidade)
@@ -88,10 +88,10 @@ Cada item indica o pilar atendido e um teste de aceite curto, que pode virar evi
 
 ## P1: Protocolo criptográfico (núcleo do trabalho)
 
-- [ ] **Handshake ECDH autenticado com ECDSA** (Autenticidade)
+- [x] **Handshake ECDH autenticado com ECDSA** (Autenticidade)
   - Chaves ECDH efêmeras assinadas pela chave de identidade; recusar handshake sem assinatura válida.
   - Aceite: handshake sem assinatura ou com assinatura inválida é recusado; simular MITM e verificar que falha.
-- [ ] **Encrypt-then-MAC correto** (Confidencialidade, Integridade)
+- [x] **Encrypt-then-MAC correto** (Confidencialidade, Integridade)
   - Serpent-CBC (ou CTR) + HMAC sobre IV + cabeçalho + texto cifrado; chaves de cifra e de MAC independentes (via HKDF), uma por direção; comparação do MAC em tempo constante; IV aleatório por mensagem.
   - Aceite: alterar um bit do texto cifrado, do IV ou do cabeçalho faz a mensagem ser rejeitada antes de decifrar.
 - [x] **Proteção contra replay** (Integridade)
@@ -103,9 +103,8 @@ Cada item indica o pilar atendido e um teste de aceite curto, que pode virar evi
 - [x] **Forward secrecy por sessão** (Confidencialidade)
   - Descartar as chaves efêmeras do ECDH após derivar a chave de sessão; não persistir a chave de sessão.
   - Aceite: após encerrar a sessão, não existe chave em disco capaz de decifrar o tráfego antigo.
-- [ ] **Não repúdio: decidir e declarar** (Não repúdio)
-  - Opção A: assinar cada mensagem com ECDSA. Opção B: declarar fora do escopo, explicando que HMAC com chave compartilhada autentica o canal mas não prova autoria.
-  - Aceite: a decisão está escrita no relatório; se for A, uma mensagem com assinatura inválida é rejeitada.
+- [x] **Não repúdio: decidir e declarar** (Não repúdio)
+  - **Decisão adotada (Opção B):** fora do escopo desta POC — HMAC-SHA256 com chave compartilhada autentica o canal entre os participantes, mas não prova autoria para terceiros (pois ambos conhecem a chave de sessão). Declarado explicitamente como limitação.
 
 ## P1: Disponibilidade
 

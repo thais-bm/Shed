@@ -108,14 +108,27 @@ class RelayAuditor:
 
         elif tipo == "CHAT_MESSAGE":
             payload_hex = str(envelope.get("payload", ""))
-            # Estrutura: [16 bytes IV (32 hex)] + [Ciphertext Serpent] + [32 bytes HMAC (64 hex)]
-            iv_hex = payload_hex[:32]
-            mac_hex = payload_hex[-64:] if len(payload_hex) >= 96 else ""
-            cipher_hex = payload_hex[32:-64] if len(payload_hex) >= 96 else payload_hex
+            total_bytes = len(payload_hex) // 2
+            # Estrutura com rotação: [4B "SKR1" (8 hex)] + [8B época (16 hex)] + [16B IV (32 hex)] + [Ciphertext] + [32B HMAC (64 hex)]
+            if payload_hex.lower().startswith("534b5231") and len(payload_hex) >= 24 + 96:
+                epoch = int(payload_hex[8:24], 16)
+                iv_hex = payload_hex[24:56]
+                mac_hex = payload_hex[-64:]
+                cipher_hex = payload_hex[56:-64]
+                header_line = f"Cabeçalho (SKR1+época): 12 bytes (época={epoch}, autenticado como AAD)\n"
+                size_summary = f"{total_bytes} bytes = cabeçalho 12 + IV 16 + cifra {len(cipher_hex) // 2} + HMAC 32"
+            else:
+                # Formato legado: [16 bytes IV (32 hex)] + [Ciphertext Serpent] + [32 bytes HMAC (64 hex)]
+                iv_hex = payload_hex[:32]
+                mac_hex = payload_hex[-64:] if len(payload_hex) >= 96 else ""
+                cipher_hex = payload_hex[32:-64] if len(payload_hex) >= 96 else payload_hex
+                header_line = ""
+                size_summary = f"{total_bytes} bytes = IV 16 + cifra {len(cipher_hex) // 2} + HMAC 32"
 
             details = (
                 f"Tráfego             : {remetente} -> {destinatario} ({destino_status})\n"
-                f"Pacote total        : {len(payload_hex) // 2} bytes = IV 16 + cifra {len(cipher_hex) // 2} + HMAC 32\n"
+                f"Pacote total        : {size_summary}\n"
+                f"{header_line}"
                 f"IV (16 bytes)       : {iv_hex}\n"
                 f"Cifra Serpent (CBC) : {cipher_hex[:40]}...\n"
                 f"Lacre HMAC-SHA256   : {mac_hex[:40]}...\n"

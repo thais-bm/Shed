@@ -35,6 +35,11 @@ async function request(path, options = {}) {
 
     headers.set("Accept", "application/json");
 
+    const token = sessionStorage.getItem("shed.token");
+    if (token && !headers.has("Authorization")) {
+      headers.set("Authorization", `Bearer ${token}`);
+    }
+
     const response = await fetch(`${env.API_BASE_URL}${path}`, {
       ...options,
       headers,

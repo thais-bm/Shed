@@ -25,32 +25,38 @@ class KeyRotations:
 
         return int(current_time // self.key_rotation_interval)
 
-    def get_protocol(self, epoch: int, cache: bool = True) -> SerpentProtocol:
+    def get_protocol(self, epoch: int, cache: bool = True, direction: str = "") -> SerpentProtocol:
         if epoch < 0:
             raise ValueError("Época inválida")
 
-        if cache and epoch in self.protocols:
-            return self.protocols[epoch]
+        cache_key = epoch if not direction else (epoch, direction)
+        if cache and cache_key in self.protocols:
+            return self.protocols[cache_key]
 
         epoch_bytes = epoch.to_bytes(8, "big")
+        info = (
+            b"serpent-key-rotation-v1"
+            if not direction
+            else f"serpent-key-rotation-v1:{direction}".encode("utf-8")
+        )
         epoch_key = HKDF(
             algorithm=hashes.SHA256(),
             length=32,
             salt=epoch_bytes,
-            info=b"serpent-key-rotation-v1",
+            info=info,
         ).derive(self.session_key)
 
         protocol = SerpentProtocol(epoch_key, audit=self.audit)
         if cache:
-            self.protocols[epoch] = protocol
+            self.protocols[cache_key] = protocol
 
         return protocol
 
-    def rotate_keys(self, current_time=None) -> int:
+    def rotate_keys(self, current_time=None, direction: str = "") -> int:
         epoch = self.current_epoch(current_time)
 
-        # Garante que a chave desta época foi derivada.
-        self.get_protocol(epoch)
+        # Garante que a chave desta época/direção foi derivada.
+        self.get_protocol(epoch, direction=direction)
 
         return epoch
 

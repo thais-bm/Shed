@@ -46,6 +46,8 @@ class SecureSession:
         self.send_seq = 0  # Último número de sequência enviado
         self.recv_seq = 0  # Último número de sequência aceito do par
         self.recv_window = ReplayWindow(REPLAY_WINDOW_SIZE)
+        self._send_direction = ""
+        self._recv_direction = ""
 
     @property
     def is_established(self) -> bool:
@@ -70,16 +72,19 @@ class SecureSession:
         signature: bytes | None = None,
         peer_identity_public_key_pem: bytes | None = None,
     ):
-        # 1. Se a chave de identidade do par foi informada, exige e valida a assinatura ECDSA
-        if peer_identity_public_key_pem is not None:
-            if signature is None:
-                raise ValueError("Assinatura ECDSA ausente no handshake autenticado.")
-            self.identity_manager.verify_ephemeral_key(
-                peer_identity_public_key_pem=peer_identity_public_key_pem,
-                ephemeral_public_key_pem=peer_public_key_pem,
-                signature=signature,
+        # 1. Exige chave de identidade do par e assinatura ECDSA válida em todo handshake
+        if not peer_identity_public_key_pem:
+            raise ValueError(
+                "Chave pública de identidade do contato ausente no handshake autenticado."
             )
-            self.peer_identity_public_key_pem = peer_identity_public_key_pem
+        if not signature:
+            raise ValueError("Assinatura ECDSA ausente no handshake autenticado.")
+        self.identity_manager.verify_ephemeral_key(
+            peer_identity_public_key_pem=peer_identity_public_key_pem,
+            ephemeral_public_key_pem=peer_public_key_pem,
+            signature=signature,
+        )
+        self.peer_identity_public_key_pem = peer_identity_public_key_pem
 
         # 2. Guarda a chave pública recebida do par e deriva a chave simétrica
         self.peer_public_key_pem = peer_public_key_pem
@@ -89,6 +94,10 @@ class SecureSession:
         self.session_key = self.ecdh.derive_sym_key(self.private_key, peer_public_key)
         self.private_key = None
         self.ecdh = None
+        my_id = self._sender_id(self.get_public_key())
+        peer_id = self._sender_id(peer_public_key_pem)
+        self._send_direction = f"{my_id}->{peer_id}"
+        self._recv_direction = f"{peer_id}->{my_id}"
         self.key_rotations = KeyRotations(
             session_key=self.session_key,
             key_rotation_interval=3600,
@@ -137,8 +146,8 @@ class SecureSession:
     def encrypt(self, message: str) -> bytes:
         if not self.is_established:
             raise RuntimeError("A sessão segura ainda não foi estabelecida.")
-        epoch = self.key_rotations.rotate_keys()
-        protocol = self.key_rotations.get_protocol(epoch)
+        epoch = self.key_rotations.rotate_keys(direction=self._send_direction)
+        protocol = self.key_rotations.get_protocol(epoch, direction=self._send_direction)
         self.send_seq += 1
         SecurityAuditor.log_step(
             "REPLAY",
@@ -168,7 +177,9 @@ class SecureSession:
                 raise ValueError("Pacote de rotação corrompido ou muito pequeno.")
             epoch_header = payload[:header_length]
             epoch = int.from_bytes(payload[len(ROTATION_PACKET_MAGIC):header_length], "big")
-            protocol = self.key_rotations.get_protocol(epoch, cache=False)
+            protocol = self.key_rotations.get_protocol(
+                epoch, cache=False, direction=self._recv_direction
+            )
             plaintext = protocol.decrypt_message(payload[header_length:], aad=epoch_header)
         else:
             # Compatibilidade com pacotes enviados antes da rotação de chaves.

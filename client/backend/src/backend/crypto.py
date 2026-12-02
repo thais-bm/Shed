@@ -1,42 +1,80 @@
 # src/backend/crypto.py
+import os
+
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from .audit import SecurityAuditor
 
 
 class PasswordKeyDeriver:
     """
-    Implementa a Derivação de Chave Dividida (Split-Key Derivation) no cliente.
+    Implementa a Derivação de Chave Dividida (Split-Key Derivation) no cliente com Argon2id.
     A senha mestre do usuário NUNCA é enviada ao servidor relé:
-      - Metade 1 (local_storage_key - 32 bytes): fica 100% na máquina local para cifrar chaves/dados.
-      - Metade 2 (relay_login_secret - 64 hex chars): enviada ao relé para autenticação Argon2.
+      - Primeiro passa por Argon2id com sal aleatório por usuário (resistente a ataques offline).
+      - Depois deriva com HKDF-SHA256 duas chaves independentes de 256 bits:
+        1. local_storage_key (32 bytes): fica 100% na máquina local para cifrar chaves/dados.
+        2. relay_login_secret (64 hex chars): enviada ao relé para autenticação Argon2.
     """
 
-    @staticmethod
-    def derive_master_keys(username: str, master_password: str) -> tuple[bytes, str]:
-        normalized_user = username.strip().lower().encode("utf-8")
-        kdf = HKDF(
-            algorithm=hashes.SHA256(),
-            length=64,
-            salt=normalized_user,
-            info=b"shed-master-password-split",
-        )
-        key_material = kdf.derive(master_password.encode("utf-8"))
+    SALT_LENGTH = 16
+    ARGON2_ITERATIONS = 3
+    ARGON2_LANES = 4
+    ARGON2_MEMORY_COST = 65536  # 64 MiB
 
-        local_storage_key = key_material[:32]
-        relay_login_secret = key_material[32:].hex()
+    @classmethod
+    def generate_salt(cls) -> bytes:
+        """Gera um sal criptograficamente aleatório por usuário."""
+        return os.urandom(cls.SALT_LENGTH)
+
+    @classmethod
+    def derive_master_keys(
+        cls,
+        username: str,
+        master_password: str,
+        salt: bytes | None = None,
+    ) -> tuple[bytes, str]:
+        normalized_user = username.strip().lower().encode("utf-8")
+        effective_salt = salt if salt is not None else cls.generate_salt()
+        if len(effective_salt) < 8:
+            raise ValueError("Salt do Argon2id deve conter pelo menos 8 bytes.")
+
+        argon2 = Argon2id(
+            salt=effective_salt,
+            length=32,
+            iterations=cls.ARGON2_ITERATIONS,
+            lanes=cls.ARGON2_LANES,
+            memory_cost=cls.ARGON2_MEMORY_COST,
+            ad=normalized_user,
+        )
+        master_key = argon2.derive(master_password.encode("utf-8"))
+
+        local_storage_key = HKDF(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=effective_salt,
+            info=b"shed-local-storage-key",
+        ).derive(master_key)
+        relay_login_secret = HKDF(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=effective_salt,
+            info=b"shed-relay-login-secret",
+        ).derive(master_key).hex()
 
         SecurityAuditor.banner(
-            "CHAVES 1/4 - SPLIT-KEY DA SENHA (HKDF-SHA256)",
-            "Uma senha -> duas chaves independentes. O Relé só recebe uma delas.",
+            "CHAVES 1/4 - SPLIT-KEY DA SENHA (ARGON2ID + HKDF-SHA256)",
+            "Argon2id com sal aleatório por usuário -> duas chaves independentes. O Relé só recebe uma delas.",
         )
         SecurityAuditor.log_step(
             "AUTH",
             f"Split-Key concluído para '{username.strip().lower()}'.",
-            "Entrada            : senha mestre (fica só na memória; nunca é enviada)\n"
+            "KDF                : Argon2id (64 MiB, 3 iterações, 4 lanes, sal aleatório de 16 B) + HKDF-SHA256\n"
+            f"Sal (fingerprint)  : {SecurityAuditor.fingerprint(effective_salt)} (único por conta)\n"
+            "Entrada            : senha mestre (fica só na memória; nunca é enviada nem registrada)\n"
             f"local_storage_key  : 32 B | fingerprint {SecurityAuditor.fingerprint(local_storage_key)} | NUNCA sai do dispositivo (cifra o cofre SQLite)\n"
             f"relay_login_secret : 32 B | fingerprint {SecurityAuditor.fingerprint(relay_login_secret)} | único valor enviado ao Relé (guardado lá como hash Argon2)\n"
             "Garantia           : o Relé não consegue derivar a local_storage_key a partir do que recebe.",

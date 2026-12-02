@@ -4,6 +4,7 @@ import sqlite3
 import time
 
 import pytest
+from backend.crypto import IdentityKeyManager
 from backend.session import (
     MAX_FUTURE_SKEW_SECONDS,
     REPLAY_WINDOW_SIZE,
@@ -14,9 +15,17 @@ from backend.storage import LocalStorage
 
 
 def _par_estabelecido():
-    alice, bob = SecureSession(), SecureSession()
-    alice.establish_session(bob.get_public_key())
-    bob.establish_session(alice.get_public_key())
+    mgr = IdentityKeyManager()
+    alice_priv, alice_pub = mgr.generate_identity_key_pair()
+    bob_priv, bob_pub = mgr.generate_identity_key_pair()
+    alice_pub_pem = mgr.export_public_key(alice_pub)
+    bob_pub_pem = mgr.export_public_key(bob_pub)
+
+    alice, bob = SecureSession(alice_pub_pem), SecureSession(bob_pub_pem)
+    alice_eph, alice_sig = alice.get_signed_public_key(alice_priv)
+    bob_eph, bob_sig = bob.get_signed_public_key(bob_priv)
+    alice.establish_session(bob_eph, signature=bob_sig, peer_identity_public_key_pem=bob_pub_pem)
+    bob.establish_session(alice_eph, signature=alice_sig, peer_identity_public_key_pem=alice_pub_pem)
     return alice, bob
 
 
@@ -73,8 +82,19 @@ def test_mensagem_na_borda_mais_antiga_da_janela_e_aceita():
 def test_reflexao_para_o_proprio_remetente_e_rejeitada():
     alice, bob = _par_estabelecido()
     pacote = alice.encrypt("olá")
-    with pytest.raises(ReplayError):
+    # Chaves direcionais (Alice->Bob != Bob->Alice) já barram reflexão no HMAC antes de decifrar
+    with pytest.raises(ValueError, match="HMAC"):
         alice.decrypt(pacote)
+    # Defesa em profundidade: mesmo usando o canal legado com chave compartilhada, o campo sid barra reflexão
+    envelope = {
+        "seq": 1,
+        "ts": int(time.time()),
+        "sid": SecureSession._sender_id(alice.get_public_key()),
+        "text": "refletida",
+    }
+    pacote_legado = alice.serpent.encrypt_message(json.dumps(envelope))
+    with pytest.raises(ReplayError):
+        alice.decrypt(pacote_legado)
 
 
 def test_timestamp_no_futuro_e_rejeitado():

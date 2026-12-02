@@ -184,6 +184,8 @@ async def obter_historico(
 
 
 @chat_router.get("/audit-log")
-async def obter_log_auditoria():
+async def obter_log_auditoria(
+    current_user: str = Depends(require_authenticated_user),
+):
     """Retorna o passo a passo criptográfico (ECDH, ECDSA, HKDF, Serpent, HMAC, TOFU) desta instância."""
-    return {"audit_log": SecurityAuditor.get_history()}
+    return {"username": current_user, "audit_log": SecurityAuditor.get_history()}

@@ -119,6 +119,7 @@ export default function ChatPage() {
       return;
     }
     sessionStorage.removeItem("shed.username");
+    sessionStorage.removeItem("shed.token");
     navigate("/login", { replace: true });
   };
 

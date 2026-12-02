@@ -81,15 +81,19 @@ async def fetch_and_pin_peer_identity_key(peer_username: str) -> bytes | None:
 # Construção de Envelopes do Handshake
 # =============================================================================
 def _build_key_exchange_envelope(tipo: str, contato: str, sessao: SecureSession) -> dict[str, str]:
-    """Monta um envelope KEY_EXCHANGE_* com a chave efêmera ECDH (assinada com ECDSA, se houver identidade)."""
-    envelope = {"type": tipo, "from": state.username, "to": contato}
-    if state.identity_private_key is not None:
-        pub_pem, sig = sessao.get_signed_public_key(state.identity_private_key)
-        envelope["public_key"] = pub_pem.decode("utf-8")
-        envelope["signature"] = sig.hex()
-    else:
-        envelope["public_key"] = sessao.get_public_key().decode("utf-8")
-    return envelope
+    """Monta um envelope KEY_EXCHANGE_* com a chave efêmera ECDH obrigatoriamente assinada com ECDSA."""
+    if state.identity_private_key is None:
+        raise RuntimeError(
+            "Chave privada de identidade ausente: não é possível assinar o handshake ECDH."
+        )
+    pub_pem, sig = sessao.get_signed_public_key(state.identity_private_key)
+    return {
+        "type": tipo,
+        "from": state.username,
+        "to": contato,
+        "public_key": pub_pem.decode("utf-8"),
+        "signature": sig.hex(),
+    }
 
 
 def _new_secure_session() -> SecureSession:
@@ -100,12 +104,19 @@ def _new_secure_session() -> SecureSession:
 
 
 async def _establish_from_envelope(sessao: SecureSession, remetente: str, envelope: dict) -> None:
-    """Valida a assinatura ECDSA (com TOFU) e deriva a chave de sessão apenas em memória."""
+    """Exige e valida a assinatura ECDSA (com TOFU) e deriva a chave de sessão apenas em memória."""
     peer_id_pub = await fetch_and_pin_peer_identity_key(remetente)
     sig_hex = envelope.get("signature")
+    if not isinstance(sig_hex, str) or not sig_hex.strip():
+        raise ValueError("Assinatura ECDSA ausente no handshake autenticado.")
+    try:
+        signature = bytes.fromhex(sig_hex)
+    except ValueError as exc:
+        raise ValueError("Assinatura ECDSA malformada no handshake autenticado.") from exc
+
     sessao.establish_session(
         peer_public_key_pem=envelope["public_key"].encode("utf-8"),
-        signature=bytes.fromhex(sig_hex) if sig_hex else None,
+        signature=signature,
         peer_identity_public_key_pem=peer_id_pub,
     )
     safety_number_detail = (
@@ -180,7 +191,7 @@ async def flush_pending_handshake_messages(contato: str, ws) -> None:
     for payload_hex in pendentes_entrada:
         try:
             texto_limpo = sessao.decrypt(bytes.fromhex(payload_hex))
-            SecurityAuditor.log_step("API", f"Mensagem retida de {contato} decifrada:", texto_limpo)
+            SecurityAuditor.log_step("API", f"Mensagem retida de '{contato}' decifrada e salva localmente.")
             LocalStorage(state.username).save_message(contact_username=contato, is_sender=False, content=texto_limpo)
         except Exception as exc:
             SecurityAuditor.log_step("API", f"Erro ao decifrar mensagem retida de {contato}: {exc}")
@@ -270,7 +281,7 @@ async def _handle_chat_message(ws, remetente: str, envelope: dict) -> None:
     except ReplayError as exc:
         SecurityAuditor.log_step("API", f"REPLAY/mensagem inválida de '{remetente}' descartada.", str(exc))
         return
-    SecurityAuditor.log_step("API", f"Nova mensagem recebida de {remetente}", texto_limpo)
+    SecurityAuditor.log_step("API", f"Nova mensagem recebida de '{remetente}' e salva localmente.")
     LocalStorage(state.username).save_message(contact_username=remetente, is_sender=False, content=texto_limpo)
 
 _ENVELOPE_HANDLERS = {
@@ -288,7 +299,7 @@ _ENVELOPE_HANDLERS = {
 def get_relay_ws_url() -> str:
     if not state.username or not state.relay_jwt_token:
         raise RuntimeError("Usuário ainda não autenticado.")
-    return f"{RELAY_WS_BASE_URL}/ws/{state.username}?token={state.relay_jwt_token}"
+    return f"{RELAY_WS_BASE_URL}/ws/{state.username}"
 
 
 async def listen_to_relay() -> None:
@@ -300,7 +311,8 @@ async def listen_to_relay() -> None:
         return
 
     try:
-        async with websockets.connect(get_relay_ws_url()) as ws:
+        ws_headers = {"Authorization": f"Bearer {state.relay_jwt_token}"}
+        async with websockets.connect(get_relay_ws_url(), additional_headers=ws_headers) as ws:
             state.relay_websocket = ws
             SecurityAuditor.log_step("API", f"Conectado ao Relé Central como '{state.username}'")
 

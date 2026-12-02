@@ -6,40 +6,65 @@ from backend.storage import LocalStorage
 
 def test_split_key_derivation_and_encrypted_identity_vault(tmp_path):
     """
-    Valida a Ideia 3 (Split-Key Password Derivation):
+    Valida a Ideia 3 (Split-Key Password Derivation com Argon2id + sal aleatório):
     - A senha mestre gera duas chaves independentes (local_storage_key e relay_login_secret).
+    - Dois usuários (ou duas contas) com a mesma senha geram derivações diferentes graças ao sal aleatório.
     - A chave privada de identidade ECDSA fica cifrada no SQLite local com local_storage_key.
     - Uma senha incorreta não consegue abrir a chave privada local.
     """
-    local_key, relay_secret = PasswordKeyDeriver.derive_master_keys("alice", "MinhaSenhaSecreta!")
+    alice_salt = PasswordKeyDeriver.generate_salt()
+    bob_salt = PasswordKeyDeriver.generate_salt()
+    assert alice_salt != bob_salt
+
+    local_key, relay_secret = PasswordKeyDeriver.derive_master_keys(
+        "alice", "MinhaSenhaSecreta!", salt=alice_salt
+    )
 
     assert len(local_key) == 32
     assert len(relay_secret) == 64
     assert "MinhaSenhaSecreta!" not in relay_secret
 
-    # Outro usuário com a mesma senha gera chaves diferentes (graças ao salt do username)
-    bob_local_key, bob_relay_secret = PasswordKeyDeriver.derive_master_keys("bob", "MinhaSenhaSecreta!")
+    # Mesmo com a mesma senha, dois usuários (com sais aleatórios distintos) geram chaves diferentes
+    bob_local_key, bob_relay_secret = PasswordKeyDeriver.derive_master_keys(
+        "bob", "MinhaSenhaSecreta!", salt=bob_salt
+    )
     assert local_key != bob_local_key
     assert relay_secret != bob_relay_secret
 
-    # Gera e cifra a Chave Privada de Identidade no banco local
+    # Sem passar sal explicitamente, duas chamadas com a mesma senha também geram sais e chaves diferentes
+    rand_local_1, rand_relay_1 = PasswordKeyDeriver.derive_master_keys("alice", "MinhaSenhaSecreta!")
+    rand_local_2, rand_relay_2 = PasswordKeyDeriver.derive_master_keys("alice", "MinhaSenhaSecreta!")
+    assert rand_local_1 != rand_local_2
+    assert rand_relay_1 != rand_relay_2
+
+    # Gera e cifra a Chave Privada de Identidade no banco local (salvando o sal do KDF)
     id_mgr = IdentityKeyManager()
     priv, pub = id_mgr.generate_identity_key_pair()
     pub_pem = id_mgr.export_public_key(pub).decode("utf-8")
     encrypted_priv_pem = id_mgr.export_private_key(priv, local_storage_key=local_key)
 
     db = LocalStorage("alice", db_dir=tmp_path)
-    db.save_my_identity(encrypted_priv_pem, pub_pem)
+    db.save_my_identity(encrypted_priv_pem, pub_pem, kdf_salt=alice_salt)
 
     saved = db.get_my_identity()
     assert saved is not None
+    assert saved["kdf_salt"] == alice_salt
 
-    # Senha correta desbloqueia a chave privada
-    loaded_priv = id_mgr.load_private_key(saved["encrypted_private_key_pem"], local_storage_key=local_key)
+    # Senha correta com o sal salvo desbloqueia a chave privada
+    reloaded_local_key, reloaded_relay_secret = PasswordKeyDeriver.derive_master_keys(
+        "alice", "MinhaSenhaSecreta!", salt=saved["kdf_salt"]
+    )
+    assert reloaded_local_key == local_key
+    assert reloaded_relay_secret == relay_secret
+    loaded_priv = id_mgr.load_private_key(
+        saved["encrypted_private_key_pem"], local_storage_key=reloaded_local_key
+    )
     assert id_mgr.export_public_key(loaded_priv.public_key()).decode("utf-8") == pub_pem
 
     # Senha errada falha ao descriptografar a chave privada
-    wrong_local_key, _ = PasswordKeyDeriver.derive_master_keys("alice", "SenhaErrada")
+    wrong_local_key, _ = PasswordKeyDeriver.derive_master_keys(
+        "alice", "SenhaErrada", salt=saved["kdf_salt"]
+    )
     with pytest.raises(ValueError):
         id_mgr.load_private_key(saved["encrypted_private_key_pem"], local_storage_key=wrong_local_key)
 
