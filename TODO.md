@@ -109,8 +109,8 @@ Cada item indica o pilar atendido e um teste de aceite curto, que pode virar evi
 
 ## P1: Disponibilidade
 
-- [ ] **Limites de tamanho e formato** (Disponibilidade)
-  - Tamanho máximo de mensagem HTTP, frame WebSocket, envelope e username; rejeitar entrada inválida antes de qualquer processamento caro.
+- [x] **Limites de tamanho e formato** (Disponibilidade)
+  - Corpos HTTP até 256 KiB, mensagens WebSocket até 64 KiB, envelopes até 32 KiB e usernames ASCII de 3 a 32 caracteres; texto de chat limitado a 2500 bytes UTF-8.
   - Aceite: payload acima do limite é recusado sem derrubar o servidor.
 - [x] **Fila offline limitada** (Disponibilidade, Integridade)
   - TTL de 24 horas, limite de 50 mensagens por destinatário e recusa de novas mensagens quando a fila estiver cheia; só apagar após confirmação de entrega (ACK).

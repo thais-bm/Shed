@@ -352,3 +352,77 @@ def test_websocket_refuses_new_offline_message_when_queue_is_full(client, monkey
         rejected = json.loads(ws_alice.receive_text())
         assert rejected["type"] == "ERROR"
         assert rejected["code"] == "OFFLINE_QUEUE_FULL"
+
+
+def test_http_and_websocket_size_limits(client):
+    oversized_http = client.post(
+        "/auth/login",
+        content=b"x" * (256 * 1024 + 1),
+        headers={"Content-Type": "application/json"},
+    )
+    assert oversized_http.status_code == 413
+
+    token = client.post(
+        "/auth/register",
+        json={"username": "alice", "password": "password123"},
+    ).json()["access_token"]
+    oversized_envelope = {
+        "type": "CHAT_MESSAGE",
+        "from": "alice",
+        "to": "alice",
+        "payload": "x" * (32 * 1024),
+    }
+
+    with pytest.raises(WebSocketDisconnect) as exc_info:
+        with client.websocket_connect(f"/ws/alice?token={token}") as websocket:
+            websocket.send_text(json.dumps(oversized_envelope))
+            websocket.receive_text()
+    assert exc_info.value.code == 1009
+
+    oversized_frame = {
+        **oversized_envelope,
+        "payload": "x" * (64 * 1024),
+    }
+    with pytest.raises(WebSocketDisconnect) as exc_info:
+        with client.websocket_connect(f"/ws/alice?token={token}") as websocket:
+            websocket.send_text(json.dumps(oversized_frame))
+            websocket.receive_text()
+    assert exc_info.value.code == 1009
+
+
+def test_register_rejects_username_over_limit(client):
+    response = client.post(
+        "/auth/register",
+        json={"username": "a" * 33, "password": "password123"},
+    )
+    assert response.status_code == 422
+
+    token = client.post(
+        "/auth/register",
+        json={"username": "alice", "password": "password123"},
+    ).json()["access_token"]
+    invalid_friend_path = client.post(
+        f"/friends/request/{'a' * 33}",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert invalid_friend_path.status_code == 422
+
+
+def test_websocket_rejects_username_over_limit(client):
+    with pytest.raises(WebSocketDisconnect) as exc_info:
+        with client.websocket_connect(f"/ws/{'a' * 33}") as websocket:
+            websocket.receive_text()
+    assert exc_info.value.code == 1008
+
+
+def test_websocket_rejects_binary_frame_without_server_error(client):
+    token = client.post(
+        "/auth/register",
+        json={"username": "alice", "password": "password123"},
+    ).json()["access_token"]
+
+    with pytest.raises(WebSocketDisconnect) as exc_info:
+        with client.websocket_connect(f"/ws/alice?token={token}") as websocket:
+            websocket.send_bytes(b"not-json")
+            websocket.receive_text()
+    assert exc_info.value.code == 1003

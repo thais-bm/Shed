@@ -1,6 +1,13 @@
 # client/backend/src/backend/state.py
 import asyncio
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
+from .limits import (
+    MAX_MESSAGE_TEXT_BYTES,
+    MAX_PASSWORD_LENGTH,
+    MAX_USERNAME_LENGTH,
+    MIN_USERNAME_LENGTH,
+    USERNAME_PATTERN,
+)
 from .session import SecureSession
 
 # Endereços fixos do Servidor Relé Central
@@ -10,12 +17,28 @@ RELAY_HTTP_BASE_URL = "http://127.0.0.1:8000"
 
 # Modelos Pydantic compartilhados
 class MessagePayload(BaseModel):
-    text: str
+    text: str = Field(..., max_length=MAX_MESSAGE_TEXT_BYTES)
+
+    @field_validator("text")
+    @classmethod
+    def enforce_utf8_size(cls, value: str) -> str:
+        try:
+            encoded_size = len(value.encode("utf-8"))
+        except UnicodeEncodeError as exc:
+            raise ValueError("Message text must be valid UTF-8.") from exc
+        if encoded_size > MAX_MESSAGE_TEXT_BYTES:
+            raise ValueError("Message text exceeds the maximum allowed size.")
+        return value
 
 
 class AuthCredentialsPayload(BaseModel):
-    username: str
-    password: str
+    username: str = Field(
+        ...,
+        min_length=MIN_USERNAME_LENGTH,
+        max_length=MAX_USERNAME_LENGTH,
+        pattern=USERNAME_PATTERN,
+    )
+    password: str = Field(..., max_length=MAX_PASSWORD_LENGTH)
 
 
 class ClientState:

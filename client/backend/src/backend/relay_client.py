@@ -6,6 +6,7 @@ import websockets
 from fastapi import HTTPException
 
 from .audit import SecurityAuditor
+from .limits import MAX_WEBSOCKET_FRAME_BYTES
 from .session import ReplayError, SecureSession
 from .state import RELAY_HTTP_BASE_URL, RELAY_WS_BASE_URL, state
 from .storage import LocalStorage
@@ -332,7 +333,10 @@ async def listen_to_relay() -> None:
         return
 
     try:
-        async with websockets.connect(get_relay_ws_url()) as ws:
+        async with websockets.connect(
+            get_relay_ws_url(),
+            max_size=MAX_WEBSOCKET_FRAME_BYTES,
+        ) as ws:
             state.relay_websocket = ws
             SecurityAuditor.log_step("API", f"Conectado ao Relé Central como '{state.username}'")
 

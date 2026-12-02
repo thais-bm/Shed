@@ -275,3 +275,30 @@ def test_offline_delivery_sends_ack_after_handler(monkeypatch):
     assert websocket.sent_messages == [
         {"type": "OFFLINE_ACK", "from": "bob", "id": 42}
     ]
+
+
+def test_local_api_rejects_oversized_http_and_invalid_username(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    client = TestClient(app)
+
+    oversized_http = client.post(
+        "/auth/login",
+        content=b"x" * (256 * 1024 + 1),
+        headers={"Content-Type": "application/json"},
+    )
+    assert oversized_http.status_code == 413
+
+    invalid_username = client.post(
+        "/auth/register",
+        json={"username": "a" * 33, "password": "password123"},
+    )
+    assert invalid_username.status_code == 422
+
+    invalid_contact = client.post(f"/chat/start/{'a' * 33}")
+    assert invalid_contact.status_code == 422
+
+    oversized_message = client.post(
+        "/chat/send/alice",
+        json={"text": "😀" * 1000},
+    )
+    assert oversized_message.status_code == 422

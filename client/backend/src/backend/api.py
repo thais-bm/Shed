@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from .limits import MAX_HTTP_BODY_BYTES, RequestBodyLimitMiddleware
 from .relay_client import stop_relay_listener
 from .routes import auth_router, chat_router, friends_router
 from .state import state
@@ -17,6 +18,10 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Shed Local API", lifespan=lifespan)
+app.add_middleware(
+    RequestBodyLimitMiddleware,
+    max_body_bytes=MAX_HTTP_BODY_BYTES,
+)
 
 app.add_middleware(
     CORSMiddleware,

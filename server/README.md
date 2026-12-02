@@ -16,8 +16,15 @@ try {
 } finally {
     $jwtSecretGenerator.Dispose()
 }
-uv run uvicorn server:app --reload --host 127.0.0.1 --port 8000
+uv run uvicorn server:app --reload --host 127.0.0.1 --port 8000 --ws-max-size 65536
 ```
+
+As APIs local e do relé limitam corpos HTTP a 256 KiB e usernames a 32
+caracteres (mínimo de 3). O relé também limita mensagens WebSocket a 64 KiB e
+envelopes JSON a 32 KiB; a API local limita o texto de cada mensagem a 2500
+bytes UTF-8 para que os envelopes cifrados caibam nesse limite. Requisições HTTP
+acima do limite recebem `413`; envelopes WebSocket grandes são fechados com o
+código `1009`.
 
 O servidor falha no startup se `SHED_JWT_SECRET` estiver ausente, for curto ou
 usar o segredo de desenvolvimento conhecido. Em produção, configure-o por um
