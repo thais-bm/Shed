@@ -67,7 +67,7 @@ flowchart LR
 #### 🌐 Servidor Relé Central (`server/src/server/`)
 - **Autenticação Argon2id + JWT + Rate Limit (`OAuth2PasswordBearer`)** ([`auth.py`](server/src/server/auth.py) & [`__init__.py`](server/src/server/__init__.py)):
   - Segredo JWT obrigatório via variável de ambiente `SHED_JWT_SECRET` (mínimo 32 caracteres; recusa iniciar sem segredo ou com valor de desenvolvimento).
-  - Registro (`POST /auth/register`), Login (`POST /auth/login` + `/auth/token` para o botão **Authorize** do Swagger UI), rate limit de 5 tentativas por IP/usuário em janela de 15 minutos (`429`) e validação obrigatória de JWT no WebSocket (`/ws/{username}` via cabeçalho `Authorization: Bearer`, com fallback legado `?token=`).
+  - Registro (`POST /auth/register`), Login (`POST /auth/login` + `/auth/token` para o botão **Authorize** do Swagger UI), rate limit de 5 tentativas por IP/usuário em janela de 15 minutos (`429`) e validação obrigatória de JWT no WebSocket (`/ws/{username}` exclusivamente pelo cabeçalho `Authorization: Bearer`).
 - **Descoberta de Contatos e Grafo de Amizades** ([`database.py`](server/src/server/database.py)):
   - Busca (`GET /users/search?q=...`), chave de identidade (`GET /users/{user}/identity-key`) e ciclo completo de amizades (`POST /friends/request/{user}`, `POST /friends/accept/{user}`, `POST /friends/reject/{user}`, `DELETE /friends/{user}`, `GET /friends`).
 - **Roteamento *Friends-Only*, Limites de Tamanho e Fila Offline (*Store-and-Forward*)** ([`limits.py`](server/src/server/limits.py) & [`database.py`](server/src/server/database.py)):
@@ -108,7 +108,7 @@ flowchart LR
 ### 🔴 3. AINDA PRECISA SER FEITO (TO-DO — Próximos Passos)
 
 A aplicação é uma **POC acadêmica** e **não deve ser considerada pronta para produção**. Pendências registradas em [TODO.md](TODO.md):
-- **P1 — Transporte e execução seguros:** habilitar e exigir TLS/WSS no relé, remover o fallback `?token=` na query string do WebSocket e desabilitar `--reload` e documentação pública (`/docs`) fora de desenvolvimento.
+- O transporte de produção exige TLS/WSS no proxy reverso, rejeita conexões sem TLS encaminhado e desativa documentação fora de desenvolvimento; consulte `server/README.md` para configuração e inicialização.
 - **P2 (se sobrar tempo):** cifrar o histórico local (`messages`) em repouso no SQLite, revogação de tokens JWT (`jti`/logout no relé), enforcement de constraints (`PRAGMA foreign_keys = ON`) e transações atômicas no SQLite, e testes de propriedade/fuzz no parser de envelopes.
 - **Limitações declaradas:** não-repúdio fora do escopo (Opção B: HMAC usa chave compartilhada), protocolo customizado sem auditoria externa (Serpent-CBC + HMAC em vez de AEAD padrão), forward secrecy por sessão (não por mensagem) e visibilidade de metadados no relé.
 

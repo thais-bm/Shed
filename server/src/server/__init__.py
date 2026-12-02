@@ -6,6 +6,7 @@ from typing import Annotated
 from fastapi import (
     Depends,
     FastAPI,
+    Header,
     HTTPException,
     Path,
     Query,
@@ -45,10 +46,14 @@ from .schemas import (
     TokenResponse,
     UserPublic,
 )
+from .runtime import is_production, trusted_proxy_ips
+from .transport import ProductionTransportMiddleware
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     validate_jwt_secret()
+    if is_production():
+        trusted_proxy_ips()
     yield
 
 
@@ -67,7 +72,14 @@ def _get_allowed_origins() -> list[str]:
     return [origin.strip() for origin in raw.split(",") if origin.strip()]
 
 
-app = FastAPI(title="Shed Relay Server", lifespan=lifespan)
+PRODUCTION_MODE = is_production()
+app = FastAPI(
+    title="Shed Relay Server",
+    lifespan=lifespan,
+    docs_url=None if PRODUCTION_MODE else "/docs",
+    redoc_url=None if PRODUCTION_MODE else "/redoc",
+    openapi_url=None if PRODUCTION_MODE else "/openapi.json",
+)
 app.add_middleware(
     RequestBodyLimitMiddleware,
     max_body_bytes=MAX_HTTP_BODY_BYTES,
@@ -80,6 +92,7 @@ app.add_middleware(
     allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "Accept"],
 )
+app.add_middleware(ProductionTransportMiddleware)
 
 UsernamePath = Annotated[str, Path(min_length=3, max_length=32, pattern=USERNAME_PATTERN)]
 
@@ -376,7 +389,7 @@ async def remove_friend(
 async def relay(
     websocket: WebSocket,
     username: str,
-    token: str | None = Query(default=None),
+    authorization: str | None = Header(default=None),
     db: RelayDatabase = Depends(get_db),
 ) -> None:
     if not is_valid_username(username.strip()):
@@ -385,15 +398,11 @@ async def relay(
         return
     username = username.strip().lower()
 
-    # Prioriza token no cabeçalho Authorization: Bearer (evita expor JWT em URLs e logs de acesso)
-    auth_header = websocket.headers.get("authorization", "")
-    header_token = None
-    if auth_header.lower().startswith("bearer "):
-        header_token = auth_header[7:].strip() or None
-    effective_token = header_token or token
+    scheme, separator, token = (authorization or "").partition(" ")
+    token = token.strip() if separator and scheme.lower() == "bearer" else ""
 
     # Toda conexão exige um JWT válido emitido para uma conta registrada
-    token_username = verify_access_token(effective_token) if effective_token else None
+    token_username = verify_access_token(token) if token else None
     if token_username != username or db.get_user(username) is None:
         RelayAuditor.log_step(
             "WS",
@@ -574,5 +583,8 @@ def main() -> None:
         "server:app",
         host="127.0.0.1",
         port=8000,
+        reload=not is_production(),
+        proxy_headers=True,
+        forwarded_allow_ips=trusted_proxy_ips(),
         ws_max_size=MAX_WEBSOCKET_FRAME_BYTES,
     )

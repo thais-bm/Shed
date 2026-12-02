@@ -8,11 +8,20 @@ from .limits import (
     MIN_USERNAME_LENGTH,
     USERNAME_PATTERN,
 )
+from .runtime import relay_url
 from .session import SecureSession
 
-# Endereços fixos do Servidor Relé Central
-RELAY_WS_BASE_URL = "ws://127.0.0.1:8000"
-RELAY_HTTP_BASE_URL = "http://127.0.0.1:8000"
+# Em desenvolvimento usam loopback; em produção exigem HTTPS/WSS configurados no ambiente.
+RELAY_WS_BASE_URL = relay_url(
+    "SHED_RELAY_WS_URL",
+    "ws://127.0.0.1:8000",
+    "wss",
+)
+RELAY_HTTP_BASE_URL = relay_url(
+    "SHED_RELAY_HTTP_URL",
+    "http://127.0.0.1:8000",
+    "https",
+)
 
 
 # Modelos Pydantic compartilhados

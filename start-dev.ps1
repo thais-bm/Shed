@@ -64,7 +64,7 @@ if ([string]::IsNullOrWhiteSpace($previousJwtSecret) -or
     }
 }
 try {
-    Start-Process powershell -ArgumentList "-NoExit", "-Command", "cd '$root\server'; uv run uvicorn server:app --reload --host 127.0.0.1 --port 8000 --ws-max-size 65536"
+    Start-Process powershell -ArgumentList "-NoExit", "-Command", "`$env:SHED_ENV='development'; cd '$root\server'; uv run uvicorn server:app --reload --host 127.0.0.1 --port 8000 --ws-max-size 65536"
 } finally {
     if ($null -eq $previousJwtSecret) {
         Remove-Item Env:SHED_JWT_SECRET -ErrorAction SilentlyContinue
@@ -76,10 +76,10 @@ try {
 Start-Sleep -Seconds 2
 
 Write-Host "Iniciando Instancia Local 1 na porta 8001..." -ForegroundColor Green
-Start-Process powershell -ArgumentList "-NoExit", "-Command", "cd '$root\client\backend'; uv run uvicorn backend.api:app --reload --host 127.0.0.1 --port 8001"
+Start-Process powershell -ArgumentList "-NoExit", "-Command", "`$env:SHED_ENV='development'; cd '$root\client\backend'; uv run uvicorn backend.api:app --reload --host 127.0.0.1 --port 8001"
 
 Write-Host "Iniciando Instancia Local 2 na porta 8002..." -ForegroundColor Yellow
-Start-Process powershell -ArgumentList "-NoExit", "-Command", "cd '$root\client\backend'; uv run uvicorn backend.api:app --reload --host 127.0.0.1 --port 8002"
+Start-Process powershell -ArgumentList "-NoExit", "-Command", "`$env:SHED_ENV='development'; cd '$root\client\backend'; uv run uvicorn backend.api:app --reload --host 127.0.0.1 --port 8002"
 
 Write-Host "Iniciando Frontend 1 na porta 5173 (API 8001)..." -ForegroundColor Green
 Start-Process powershell -ArgumentList "-NoExit", "-Command", "`$env:VITE_API_BASE_URL='http://127.0.0.1:8001'; cd '$root\client\frontend'; & '$root\client\frontend\node_modules\.bin\vite.cmd' --host 127.0.0.1 --port 5173"

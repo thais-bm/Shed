@@ -33,7 +33,7 @@ Há controles importantes implementados, mas a aplicação ainda **não deve ser
 ### Servidor Relé Central (`server/src/server/`)
 - [x] **Autenticação Argon2 + JWT (`auth.py`, `__init__.py`)**:
   - Endpoints `/auth/register`, `/auth/login` e `/auth/token` compatíveis com JSON e formulário OAuth2 do Swagger UI.
-  - Validação obrigatória de token JWT no WebSocket `/ws/{username}`, priorizando o cabeçalho `Authorization: Bearer` (o cliente já envia via cabeçalho; `?token=` permanece apenas como fallback legado até a conclusão do item de transporte seguro).
+  - Validação obrigatória de token JWT no WebSocket `/ws/{username}` exclusivamente pelo cabeçalho `Authorization: Bearer`; tokens na query string são rejeitados.
 - [x] **Grafo de Amizades, Roteamento *Friends-Only* e Fila Offline (`database.py`)**:
   - Busca de usuários (`/users/search`), consulta de chave pública (`/users/{username}/identity-key`) e gestão completa de amigos (`request`, `accept`, `reject`, `DELETE`, `GET /friends`).
   - Bloqueio de pacotes entre não-amigos e armazenamento *Store-and-Forward* (`offline_messages`) para destinatários desconectados.
@@ -114,9 +114,9 @@ Cada item indica o pilar atendido e um teste de aceite curto, que pode virar evi
 - [x] **Fila offline limitada** (Disponibilidade, Integridade)
   - TTL de 24 horas, limite de 50 mensagens por destinatário e recusa de novas mensagens quando a fila estiver cheia; só apagar após confirmação de entrega (ACK).
   - Aceite: fila cheia recusa ou descarta conforme a política; mensagem expirada some; sem ACK, a mensagem permanece.
-- [ ] **Transporte e execução seguros** (Confidencialidade, Disponibilidade)
-  - TLS/WSS no relé (URLs no cliente ainda fixas em `http://`/`ws://`); remover o fallback `?token=` na query string do WebSocket (o cliente já envia `Authorization: Bearer` e o relé já o prioriza); sem `--reload` nem documentação pública (`/docs`, `/redoc`, `/openapi.json`) fora de desenvolvimento; manter API local só em loopback (`127.0.0.1`).
-  - Aceite: conexão sem TLS é recusada em modo de produção; WebSocket rejeita token na query string e autentica apenas por cabeçalho ou primeira mensagem.
+- [x] **Transporte e execução seguros** (Confidencialidade, Disponibilidade)
+  - TLS/WSS termina em proxy reverso; URLs do relé configuráveis por ambiente e HTTPS/WSS obrigatório em produção; tokens WebSocket aceitos somente no cabeçalho `Authorization: Bearer`; sem `--reload` nem documentação pública (`/docs`, `/redoc`, `/openapi.json`) fora de desenvolvimento; API local vinculada e restrita a loopback (`127.0.0.1`).
+  - Aceite: HTTP/WS sem TLS encaminhado é recusado em produção; token na query string é rejeitado.
 
 ## P2: Só se sobrar tempo
 

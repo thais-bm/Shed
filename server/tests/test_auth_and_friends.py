@@ -220,6 +220,11 @@ def test_websocket_auth_and_offline_queue(client: TestClient, monkeypatch, tmp_p
             ws.receive_text()
     assert exc_info.value.code == 1008
 
+    with pytest.raises(WebSocketDisconnect) as exc_info:
+        with client.websocket_connect(f"/ws/alice?token={alice_token}") as ws:
+            ws.receive_text()
+    assert exc_info.value.code == 1008
+
     # 2. Tentativa de enviar mensagem ANTES de serem amigos deve ser bloqueada (Friends-Only Routing)
     envelope = {
         "type": "CHAT_MESSAGE",
@@ -227,7 +232,9 @@ def test_websocket_auth_and_offline_queue(client: TestClient, monkeypatch, tmp_p
         "to": "bob",
         "payload": "deadbeef",
     }
-    with client.websocket_connect(f"/ws/alice?token={alice_token}") as ws_alice:
+    with client.websocket_connect(
+        "/ws/alice", headers={"Authorization": f"Bearer {alice_token}"}
+    ) as ws_alice:
         ws_alice.send_text(json.dumps(envelope))
         err_msg = json.loads(ws_alice.receive_text())
         assert err_msg["type"] == "ERROR"
@@ -238,11 +245,15 @@ def test_websocket_auth_and_offline_queue(client: TestClient, monkeypatch, tmp_p
     client.post("/friends/accept/alice", headers={"Authorization": f"Bearer {bob_token}"})
 
     # 4. Alice conecta autenticada e envia mensagem enquanto Bob está offline
-    with client.websocket_connect(f"/ws/alice?token={alice_token}") as ws_alice:
+    with client.websocket_connect(
+        "/ws/alice", headers={"Authorization": f"Bearer {alice_token}"}
+    ) as ws_alice:
         ws_alice.send_text(json.dumps(envelope))
 
     # 5. Bob recebe a mensagem offline sem removê-la antes do ACK
-    with client.websocket_connect(f"/ws/bob?token={bob_token}") as ws_bob:
+    with client.websocket_connect(
+        "/ws/bob", headers={"Authorization": f"Bearer {bob_token}"}
+    ) as ws_bob:
         delivery = json.loads(ws_bob.receive_text())
         assert delivery["type"] == "OFFLINE_DELIVERY"
         assert delivery["envelope"] == envelope
@@ -265,8 +276,12 @@ def test_websocket_auth_and_offline_queue(client: TestClient, monkeypatch, tmp_p
 
     # 6. Um novo handshake deve ser aceito após o anterior, para permitir novas sessões ECDH
     with (
-        client.websocket_connect(f"/ws/alice?token={alice_token}") as ws_alice,
-        client.websocket_connect(f"/ws/bob?token={bob_token}") as ws_bob,
+        client.websocket_connect(
+            "/ws/alice", headers={"Authorization": f"Bearer {alice_token}"}
+        ) as ws_alice,
+        client.websocket_connect(
+            "/ws/bob", headers={"Authorization": f"Bearer {bob_token}"}
+        ) as ws_bob,
     ):
         init = {
             "type": "KEY_EXCHANGE_INIT",
@@ -290,6 +305,21 @@ def test_websocket_auth_and_offline_queue(client: TestClient, monkeypatch, tmp_p
         ws_alice.send_text(json.dumps(new_init))
         ws_alice.send_text(json.dumps({**envelope, "payload": "marker"}))
         assert json.loads(ws_bob.receive_text()) == new_init
+
+
+def test_production_rejects_unencrypted_http_and_websocket(client, monkeypatch):
+    monkeypatch.setenv("SHED_ENV", "production")
+
+    response = client.get("/health")
+    assert response.status_code == 400
+
+    with TestClient(app, base_url="https://testserver") as secure_client:
+        assert secure_client.get("/health").status_code == 200
+
+    with pytest.raises(WebSocketDisconnect) as exc_info:
+        with client.websocket_connect("/ws/alice") as websocket:
+            websocket.receive_text()
+    assert exc_info.value.code == 1008
 
 
 def test_audit_log_requires_authentication(client: TestClient):
@@ -399,7 +429,9 @@ def test_websocket_refuses_new_offline_message_when_queue_is_full(client, monkey
         "payload": "first",
     }
     second_message = {**first_message, "payload": "second"}
-    with client.websocket_connect(f"/ws/alice?token={alice_token}") as ws_alice:
+    with client.websocket_connect(
+        "/ws/alice", headers={"Authorization": f"Bearer {alice_token}"}
+    ) as ws_alice:
         ws_alice.send_text(json.dumps(first_message))
         queued = json.loads(ws_alice.receive_text())
         assert queued["type"] == "OFFLINE_QUEUED"
@@ -430,7 +462,9 @@ def test_http_and_websocket_size_limits(client):
     }
 
     with pytest.raises(WebSocketDisconnect) as exc_info:
-        with client.websocket_connect(f"/ws/alice?token={token}") as websocket:
+        with client.websocket_connect(
+            "/ws/alice", headers={"Authorization": f"Bearer {token}"}
+        ) as websocket:
             websocket.send_text(json.dumps(oversized_envelope))
             websocket.receive_text()
     assert exc_info.value.code == 1009
@@ -440,7 +474,9 @@ def test_http_and_websocket_size_limits(client):
         "payload": "x" * (64 * 1024),
     }
     with pytest.raises(WebSocketDisconnect) as exc_info:
-        with client.websocket_connect(f"/ws/alice?token={token}") as websocket:
+        with client.websocket_connect(
+            "/ws/alice", headers={"Authorization": f"Bearer {token}"}
+        ) as websocket:
             websocket.send_text(json.dumps(oversized_frame))
             websocket.receive_text()
     assert exc_info.value.code == 1009
@@ -478,7 +514,9 @@ def test_websocket_rejects_binary_frame_without_server_error(client):
     ).json()["access_token"]
 
     with pytest.raises(WebSocketDisconnect) as exc_info:
-        with client.websocket_connect(f"/ws/alice?token={token}") as websocket:
+        with client.websocket_connect(
+            "/ws/alice", headers={"Authorization": f"Bearer {token}"}
+        ) as websocket:
             websocket.send_bytes(b"not-json")
             websocket.receive_text()
     assert exc_info.value.code == 1003

@@ -28,6 +28,13 @@ Para testar as dependências e a criptografia:
 uv run pytest
 ```
 
+Em produção, defina `SHED_ENV=production`,
+`SHED_RELAY_HTTP_URL=https://<dominio-do-rele>` e
+`SHED_RELAY_WS_URL=wss://<dominio-do-rele>`. O backend exige URLs HTTPS/WSS,
+desativa `/docs`, `/redoc` e `/openapi.json` e deve continuar vinculado a
+`127.0.0.1`, sem `--reload`. O relé deve estar publicado somente por um proxy
+reverso TLS confiável.
+
 Com as duas instâncias e o servidor relé (`:8000`) em execução, use a documentação interativa:
 
 - Instância 1: `http://127.0.0.1:8001/docs`

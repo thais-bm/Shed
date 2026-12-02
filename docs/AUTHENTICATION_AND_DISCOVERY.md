@@ -148,7 +148,7 @@ CREATE TABLE IF NOT EXISTS offline_messages (
 
 ### WebSocket Autenticado
 * `WS /ws/{username}`
-  - Valida o token JWT enviado no cabeçalho `Authorization: Bearer <access_token>` (com fallback legado `?token=` pendente de remoção no item de transporte seguro em [TODO.md](../TODO.md)).
+  - Valida o token JWT enviado exclusivamente no cabeçalho `Authorization: Bearer <access_token>`; tokens na query string são rejeitados.
   - Verifica se o `sub` do JWT corresponde ao `{username}` da rota.
   - Entrega envelopes pendentes da tabela `offline_messages` como `OFFLINE_DELIVERY` e remove cada item após `OFFLINE_ACK`.
 
@@ -193,4 +193,4 @@ sequenceDiagram
 3. **Fase 3 (Servidor - Gestão de Amigos)** — ✅ Concluída (busca, consulta de chave pública de identidade, ciclo completo de amizades e roteamento *Friends-Only*).
 4. **Fase 4 (Cliente Local & Frontend)** — ✅ Concluída (API modular em `client/backend/src/backend/`, autenticação Bearer nas rotas locais, proxy de amizades, `listen_to_relay` com cabeçalho `Authorization: Bearer` e interface React integrada).
 
-Pendências remanescentes de produção (TLS/WSS, remoção do fallback `?token=`, cifragem do histórico local em repouso, revogação de JWT) são rastreadas em [TODO.md](../TODO.md).
+Pendências remanescentes de produção (cifragem do histórico local em repouso e revogação de JWT) são rastreadas em [TODO.md](../TODO.md). TLS/WSS é exigido em produção via proxy reverso.

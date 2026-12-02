@@ -6,8 +6,10 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from .limits import MAX_HTTP_BODY_BYTES, RequestBodyLimitMiddleware
 from .relay_client import stop_relay_listener
+from .runtime import is_production
 from .routes import auth_router, chat_router, friends_router
 from .state import state
+from .transport import ProductionLoopbackMiddleware
 
 DEFAULT_ALLOWED_ORIGINS = [
     "http://127.0.0.1:5173",
@@ -32,7 +34,14 @@ async def lifespan(app: FastAPI):
     state.clear_sessions()
 
 
-app = FastAPI(title="Shed Local API", lifespan=lifespan)
+PRODUCTION_MODE = is_production()
+app = FastAPI(
+    title="Shed Local API",
+    lifespan=lifespan,
+    docs_url=None if PRODUCTION_MODE else "/docs",
+    redoc_url=None if PRODUCTION_MODE else "/redoc",
+    openapi_url=None if PRODUCTION_MODE else "/openapi.json",
+)
 app.add_middleware(
     RequestBodyLimitMiddleware,
     max_body_bytes=MAX_HTTP_BODY_BYTES,
@@ -45,6 +54,7 @@ app.add_middleware(
     allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "Accept"],
 )
+app.add_middleware(ProductionLoopbackMiddleware)
 
 # Registro dos módulos de rotas
 app.include_router(auth_router)
