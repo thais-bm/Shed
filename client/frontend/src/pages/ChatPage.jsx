@@ -98,14 +98,20 @@ export default function ChatPage() {
         "Compare e confirme o Safety Number por um canal independente antes de enviar.",
         "warning",
       );
-      return;
+      return false;
     }
     try {
       await enviarMensagem(activeContact, text);
+    } catch (error) {
+      showNotice(error.message, "error");
+      return false;
+    }
+    try {
       await loadMessages();
     } catch (error) {
       showNotice(error.message, "error");
     }
+    return true;
   };
 
   const showSafetyNumber = async () => {
@@ -186,14 +192,15 @@ export default function ChatPage() {
 
   const logout = async () => {
     try {
-      await sair();
+      const result = await sair();
+      sessionStorage.removeItem("shed.username");
+      navigate("/login", {
+        replace: true,
+        state: { logoutWarning: result?.revocation_warning },
+      });
     } catch (error) {
       showNotice(error.message, "error");
-      return;
     }
-    sessionStorage.removeItem("shed.username");
-    sessionStorage.removeItem("shed.token");
-    navigate("/login", { replace: true });
   };
 
   return (

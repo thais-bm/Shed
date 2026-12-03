@@ -18,7 +18,7 @@ from backend import relay_client, routes
 from backend.crypto import IdentityKeyManager, PasswordKeyDeriver
 from backend.session import SecureSession
 from backend.state import state
-from backend.storage import LocalStorage
+from backend.storage import LocalStorage, PendingCiphertextLimitError
 
 
 class FakeRelayWebSocket:
@@ -595,6 +595,57 @@ def test_offline_ciphertext_is_persisted_before_ack(tmp_path, monkeypatch):
     assert websocket.sent_messages == [
         {"type": "OFFLINE_ACK", "from": "bob", "id": 43}
     ] * 2
+
+
+def test_offline_ciphertext_queue_overflow_does_not_ack_or_drop_delivery(
+    tmp_path,
+    monkeypatch,
+):
+    class AckWebSocket:
+        def __init__(self) -> None:
+            self.sent_messages: list[dict] = []
+
+        async def send(self, raw_json: str) -> None:
+            self.sent_messages.append(json.loads(raw_json))
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(state, "username", "bob")
+    monkeypatch.setattr(state, "local_storage_key", b"b" * 32)
+    monkeypatch.setattr(state, "active_sessions", {})
+    db = LocalStorage("bob", local_storage_key=b"b" * 32)
+    for _ in range(100):
+        db.save_pending_ciphertext("alice", "00")
+
+    websocket = AckWebSocket()
+    delivery = {
+        "type": "OFFLINE_DELIVERY",
+        "from": "relay",
+        "id": 44,
+        "envelope": {
+            "type": "CHAT_MESSAGE",
+            "from": "alice",
+            "to": "bob",
+            "payload": "01",
+        },
+    }
+
+    asyncio.run(relay_client._handle_offline_delivery(websocket, delivery))
+
+    assert websocket.sent_messages == []
+    assert len(db.get_pending_ciphertexts("alice")) == 100
+    with sqlite3.connect(db.db_path) as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM quarantined_messages WHERE relay_delivery_id = ?",
+            (44,),
+        ).fetchone()[0] == 0
+
+    db.delete_pending_ciphertext(1)
+    asyncio.run(relay_client._handle_offline_delivery(websocket, delivery))
+
+    assert websocket.sent_messages == [
+        {"type": "OFFLINE_ACK", "from": "bob", "id": 44}
+    ]
+    assert len(db.get_pending_ciphertexts("alice")) == 100
 
 
 def test_persisted_ciphertext_is_decrypted_after_handshake(tmp_path, monkeypatch):

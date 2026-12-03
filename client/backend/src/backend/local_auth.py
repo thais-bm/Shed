@@ -3,6 +3,7 @@ import base64
 import json
 import secrets
 
+import httpx
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 
@@ -211,8 +212,33 @@ async def perform_local_login(username: str, password: str) -> dict:
 
 async def logout_offline_mode(current_user: str) -> dict:
     """
-    Desconecta do relé e descarta as sessões E2EE e as filas em memória.
+    Revoga o JWT no relé quando possível e encerra a sessão local.
     """
+    relay_token = state.relay_jwt_token
+    relay_token_revoked = relay_token is None
+    revocation_warning = None
+    if relay_token:
+        try:
+            await relay_request(
+                "POST",
+                "/auth/logout",
+                headers={"Authorization": f"Bearer {relay_token}"},
+            )
+            relay_token_revoked = True
+        except HTTPException as exc:
+            if exc.status_code == status.HTTP_401_UNAUTHORIZED:
+                relay_token_revoked = True
+            else:
+                revocation_warning = (
+                    "Sessão local encerrada, mas não foi possível confirmar a revogação "
+                    "do token no relé."
+                )
+        except httpx.RequestError:
+            revocation_warning = (
+                "Sessão local encerrada offline; o token do relé não pôde ser revogado "
+                "e continuará válido até expirar."
+            )
+
     await stop_relay_listener()
     state.clear_sessions()
     state.relay_jwt_token = None
@@ -220,7 +246,11 @@ async def logout_offline_mode(current_user: str) -> dict:
     state.local_storage_key = None
     state.identity_private_key = None
     state.identity_public_key_pem = None
-    return {
+    result = {
         "status": f"Usuário '{current_user}' desconectado do Relé (Modo Offline ativo).",
         "online": False,
+        "relay_token_revoked": relay_token_revoked,
     }
+    if revocation_warning:
+        result["revocation_warning"] = revocation_warning
+    return result

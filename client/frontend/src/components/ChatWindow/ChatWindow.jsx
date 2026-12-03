@@ -36,8 +36,8 @@ export default function ChatWindow({
   const send = async (event) => {
     event.preventDefault();
     if (!text.trim()) return;
-    await onSend(text);
-    setText("");
+    const sent = await onSend(text);
+    if (sent === true) setText("");
   };
 
   return (

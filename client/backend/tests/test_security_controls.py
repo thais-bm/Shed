@@ -8,6 +8,7 @@ import base64
 import json
 import time
 
+import httpx
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -280,6 +281,68 @@ def test_login_returns_local_token_without_exposing_relay_jwt(tmp_path, monkeypa
     with pytest.raises(HTTPException) as exc_info:
         require_authenticated_user("relay-jwt-secret")
     assert exc_info.value.status_code == 401
+
+
+def test_logout_revokes_relay_jwt_before_clearing_local_session(monkeypatch):
+    calls = []
+
+    async def fake_relay_request(method, path, *, headers=None, **kwargs):
+        calls.append((method, path, headers))
+        return {"status": "Token revogado."}
+
+    async def fake_stop_listener():
+        return None
+
+    monkeypatch.setattr(local_auth, "relay_request", fake_relay_request)
+    monkeypatch.setattr(local_auth, "stop_relay_listener", fake_stop_listener)
+    monkeypatch.setattr(state, "username", "alice")
+    monkeypatch.setattr(state, "relay_jwt_token", "relay-jwt-secret")
+    monkeypatch.setattr(state, "local_api_token", "local-token")
+    monkeypatch.setattr(state, "local_storage_key", b"k" * 32)
+    monkeypatch.setattr(state, "identity_private_key", object())
+    monkeypatch.setattr(state, "identity_public_key_pem", "identity")
+    monkeypatch.setattr(state, "active_sessions", {})
+
+    result = asyncio.run(local_auth.logout_offline_mode("alice"))
+
+    assert calls == [
+        (
+            "POST",
+            "/auth/logout",
+            {"Authorization": "Bearer relay-jwt-secret"},
+        )
+    ]
+    assert result["relay_token_revoked"] is True
+    assert "revocation_warning" not in result
+    assert state.relay_jwt_token is None
+    assert state.local_api_token is None
+    assert state.local_storage_key is None
+    assert state.identity_private_key is None
+
+
+def test_local_logout_surfaces_warning_when_relay_is_unreachable(monkeypatch):
+    async def unreachable_relay(*args, **kwargs):
+        raise httpx.ConnectError("relay unavailable")
+
+    async def fake_stop_listener():
+        return None
+
+    monkeypatch.setattr(local_auth, "relay_request", unreachable_relay)
+    monkeypatch.setattr(local_auth, "stop_relay_listener", fake_stop_listener)
+    monkeypatch.setattr(state, "username", "alice")
+    monkeypatch.setattr(state, "relay_jwt_token", "relay-jwt-secret")
+    monkeypatch.setattr(state, "local_api_token", "local-token")
+    monkeypatch.setattr(state, "local_storage_key", b"k" * 32)
+    monkeypatch.setattr(state, "identity_private_key", object())
+    monkeypatch.setattr(state, "identity_public_key_pem", "identity")
+    monkeypatch.setattr(state, "active_sessions", {})
+
+    result = asyncio.run(local_auth.logout_offline_mode("alice"))
+
+    assert result["relay_token_revoked"] is False
+    assert "token do relé não pôde ser revogado" in result["revocation_warning"]
+    assert state.relay_jwt_token is None
+    assert state.local_api_token is None
 
 
 # =============================================================================

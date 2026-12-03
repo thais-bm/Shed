@@ -13,7 +13,7 @@ import {
 } from "@mui/material";
 import LockRoundedIcon from "@mui/icons-material/LockRounded";
 
-export default function AuthPage({ onSubmit, error }) {
+export default function AuthPage({ onSubmit, error, notice }) {
   const [mode, setMode] = useState("login");
   const [form, setForm] = useState({ username: "", password: "" });
   const [loading, setLoading] = useState(false);
@@ -43,6 +43,7 @@ export default function AuthPage({ onSubmit, error }) {
           </Typography>
           <Stack component="form" onSubmit={submit} spacing={2}>
             {error && <Alert severity="error">{error}</Alert>}
+            {notice && <Alert severity="warning">{notice}</Alert>}
             <TextField
               label="Nome de usuário"
               value={form.username}

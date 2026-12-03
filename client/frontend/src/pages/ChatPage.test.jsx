@@ -57,4 +57,29 @@ describe("ChatPage", () => {
     expect(alert).toHaveClass("MuiAlert-standardError");
     expect(alert).toHaveTextContent("Sessão não estabelecida.");
   });
+
+  it("preserva o rascunho quando o envio abre a verificação de segurança", async () => {
+    render(
+      <AppThemeProvider>
+        <MemoryRouter initialEntries={["/chat"]}>
+          <Routes>
+            <Route path="/chat" element={<ChatPage />} />
+          </Routes>
+        </MemoryRouter>
+      </AppThemeProvider>,
+    );
+
+    fireEvent.click(await screen.findByText("bob"));
+    const input = await screen.findByPlaceholderText("Escreva uma mensagem...");
+    fireEvent.change(input, { target: { value: "draft message" } });
+    fireEvent.submit(input.closest("form"));
+
+    expect(
+      await screen.findByText(
+        "Compare e confirme o Safety Number por um canal independente antes de enviar.",
+      ),
+    ).toBeInTheDocument();
+    expect(input).toHaveValue("draft message");
+    expect(services.enviarMensagem).not.toHaveBeenCalled();
+  });
 });

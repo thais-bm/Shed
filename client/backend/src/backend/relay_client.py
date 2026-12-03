@@ -12,7 +12,7 @@ from .audit import SecurityAuditor
 from .limits import MAX_WEBSOCKET_FRAME_BYTES
 from .session import SecureSession
 from .state import RELAY_HTTP_BASE_URL, RELAY_WS_BASE_URL, state
-from .storage import LocalStorage
+from .storage import LocalStorage, PendingCiphertextLimitError
 
 MAX_HANDSHAKE_AGE_SECONDS = 300
 MAX_HANDSHAKE_FUTURE_SKEW_SECONDS = 300
@@ -576,6 +576,8 @@ async def _handle_chat_message(
                 payload_hex,
                 relay_delivery_id=relay_delivery_id,
             )
+        except PendingCiphertextLimitError:
+            raise
         except ValueError as exc:
             LocalStorage(state.username).quarantine_message(
                 remetente,
@@ -667,6 +669,12 @@ async def _handle_offline_delivery(ws, delivery: dict) -> None:
             )
         else:
             await handler(ws, remetente, envelope)
+    except PendingCiphertextLimitError:
+        SecurityAuditor.log_step(
+            "API",
+            f"Entrega offline {message_id} adiada: fila local cheia; cópia mantida no relé.",
+        )
+        return
     except (KeyError, TypeError, ValueError) as exc:
         LocalStorage(state.username).quarantine_message(
             remetente,
