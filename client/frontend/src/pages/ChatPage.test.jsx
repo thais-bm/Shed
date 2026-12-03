@@ -9,10 +9,13 @@ const services = vi.hoisted(() => ({
   buscarAmigos: vi.fn(),
   buscarHistorico: vi.fn(),
   buscarSafetyNumber: vi.fn(),
+  buscarFingerprintIdentidade: vi.fn(),
   buscarUsuarios: vi.fn(),
+  confirmarSafetyNumber: vi.fn(),
   enviarMensagem: vi.fn(),
   iniciarChat: vi.fn(),
   recusarAmizade: vi.fn(),
+  reconfiarIdentidade: vi.fn(),
   sair: vi.fn(),
   solicitarAmizade: vi.fn(),
 }));

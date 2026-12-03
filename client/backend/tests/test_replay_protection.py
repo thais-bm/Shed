@@ -29,6 +29,17 @@ def _par_estabelecido():
     return alice, bob
 
 
+def _encrypt_envelope(sender, envelope):
+    epoch = sender.key_rotations.rotate_keys(direction=sender._send_direction)
+    epoch_header = b"SKR1" + epoch.to_bytes(8, "big")
+    protocol = sender.key_rotations.get_protocol(epoch, direction=sender._send_direction)
+    ciphertext = protocol.encrypt_message(
+        json.dumps(envelope, separators=(",", ":")),
+        aad=epoch_header,
+    )
+    return epoch_header + ciphertext
+
+
 def test_mensagens_em_ordem_sao_aceitas_e_contador_avanca():
     alice, bob = _par_estabelecido()
     for i in range(1, 4):
@@ -85,16 +96,6 @@ def test_reflexao_para_o_proprio_remetente_e_rejeitada():
     # Chaves direcionais (Alice->Bob != Bob->Alice) já barram reflexão no HMAC antes de decifrar
     with pytest.raises(ValueError, match="HMAC"):
         alice.decrypt(pacote)
-    # Defesa em profundidade: mesmo usando o canal legado com chave compartilhada, o campo sid barra reflexão
-    envelope = {
-        "seq": 1,
-        "ts": int(time.time()),
-        "sid": SecureSession._sender_id(alice.get_public_key()),
-        "text": "refletida",
-    }
-    pacote_legado = alice.serpent.encrypt_message(json.dumps(envelope))
-    with pytest.raises(ReplayError):
-        alice.decrypt(pacote_legado)
 
 
 def test_timestamp_no_futuro_e_rejeitado():
@@ -105,17 +106,17 @@ def test_timestamp_no_futuro_e_rejeitado():
         "sid": SecureSession._sender_id(alice.get_public_key()),
         "text": "do futuro",
     }
-    pacote = alice.serpent.encrypt_message(json.dumps(envelope))
+    pacote = _encrypt_envelope(alice, envelope)
     with pytest.raises(ReplayError):
         bob.decrypt(pacote)
     assert bob.recv_seq == 0
     assert bob.decrypt(alice.encrypt("sequência válida")) == "sequência válida"
 
 
-def test_payload_sem_cabecalho_antireplay_e_rejeitado():
+def test_payload_legado_sem_separacao_direcional_e_rejeitado():
     alice, bob = _par_estabelecido()
     pacote = alice.serpent.encrypt_message("texto puro sem seq")
-    with pytest.raises(ReplayError):
+    with pytest.raises(ReplayError, match="legado"):
         bob.decrypt(pacote)
 
 

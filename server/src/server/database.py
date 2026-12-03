@@ -1,5 +1,6 @@
 import os
 import sqlite3
+import time
 from pathlib import Path
 
 OFFLINE_MESSAGE_TTL_SECONDS = 24 * 60 * 60
@@ -37,6 +38,7 @@ class RelayDatabase:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
         return conn
 
     def _init_db(self) -> None:
@@ -91,6 +93,14 @@ class RelayDatabase:
                 ON offline_messages (recipient_username, created_at)
                 """
             )
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS revoked_tokens (
+                    jti TEXT PRIMARY KEY,
+                    expires_at INTEGER NOT NULL
+                )
+                """
+            )
             conn.commit()
 
     # -------------------------------------------------------------------------
@@ -137,7 +147,14 @@ class RelayDatabase:
             return dict(row) if row else None
 
     def search_users(self, query: str, exclude_username: str | None = None) -> list[dict]:
-        pattern = f"%{query.strip().lower()}%"
+        literal_query = (
+            query.strip()
+            .lower()
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+        pattern = f"%{literal_query}%"
         with self._connect() as conn:
             cursor = conn.cursor()
             if exclude_username:
@@ -145,7 +162,7 @@ class RelayDatabase:
                     """
                     SELECT username, public_identity_key, created_at
                     FROM users
-                    WHERE username LIKE ? AND username != ?
+                    WHERE username LIKE ? ESCAPE '\\' AND username != ?
                     ORDER BY username ASC
                     LIMIT 25
                     """,
@@ -156,13 +173,42 @@ class RelayDatabase:
                     """
                     SELECT username, public_identity_key, created_at
                     FROM users
-                    WHERE username LIKE ?
+                    WHERE username LIKE ? ESCAPE '\\'
                     ORDER BY username ASC
                     LIMIT 25
                     """,
                     (pattern,),
                 )
             return [dict(row) for row in cursor.fetchall()]
+
+    def update_user_identity_key(self, username: str, public_identity_key: str) -> bool:
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "UPDATE users SET public_identity_key = ? WHERE username = ?",
+                (public_identity_key, username.strip().lower()),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def revoke_token(self, jti: str, expires_at: int) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM revoked_tokens WHERE expires_at <= ?", (int(time.time()),))
+            conn.execute(
+                "INSERT OR REPLACE INTO revoked_tokens (jti, expires_at) VALUES (?, ?)",
+                (jti, expires_at),
+            )
+            conn.commit()
+
+    def is_token_revoked(self, jti: str) -> bool:
+        now = int(time.time())
+        with self._connect() as conn:
+            conn.execute("DELETE FROM revoked_tokens WHERE expires_at <= ?", (now,))
+            row = conn.execute(
+                "SELECT 1 FROM revoked_tokens WHERE jti = ? AND expires_at > ?",
+                (jti, now),
+            ).fetchone()
+            conn.commit()
+            return row is not None
 
     # -------------------------------------------------------------------------
     # Amizades (Solicitações, Aceite, Remoção e Listagem)
@@ -436,5 +482,9 @@ class RelayDatabase:
             deleted = cursor.rowcount > 0
             conn.commit()
             return deleted
+
+
+def get_db() -> RelayDatabase:
+    return RelayDatabase()
 
 

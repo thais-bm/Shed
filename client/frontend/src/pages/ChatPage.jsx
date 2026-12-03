@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Alert, Box, Snackbar } from "@mui/material";
 import { useNavigate } from "react-router-dom";
 import ChatWindow from "../components/ChatWindow/ChatWindow.jsx";
+import IdentityRetrustDialog from "../components/IdentityRetrustDialog/IdentityRetrustDialog.jsx";
 import SafetyNumberDialog from "../components/SafetyNumberDialog/SafetyNumberDialog.jsx";
 import Sidebar from "../components/Sidebar/Sidebar.jsx";
 import { usePolling } from "../hooks/usePolling.js";
@@ -11,8 +12,10 @@ import {
   buscarHistorico,
   buscarSafetyNumber,
   buscarUsuarios,
+  confirmarSafetyNumber,
   enviarMensagem,
   iniciarChat,
+  reconfiarIdentidade,
   recusarAmizade,
   sair,
   solicitarAmizade,
@@ -29,7 +32,14 @@ export default function ChatPage() {
   const [messages, setMessages] = useState([]);
   const [searchResults, setSearchResults] = useState([]);
   const [notice, setNotice] = useState({ message: "", severity: "info" });
-  const [safety, setSafety] = useState({ open: false, value: "" });
+  const [safety, setSafety] = useState({
+    open: false,
+    value: "",
+    contact: "",
+    verified: false,
+    previouslyVerified: false,
+  });
+  const [retrustContact, setRetrustContact] = useState("");
   const showNotice = useCallback(
     (message, severity = "info") => setNotice({ message, severity }),
     [],
@@ -82,6 +92,14 @@ export default function ChatPage() {
   };
 
   const send = async (text) => {
+    if (!safety.verified || safety.contact !== activeContact) {
+      await showSafetyNumber();
+      showNotice(
+        "Compare e confirme o Safety Number por um canal independente antes de enviar.",
+        "warning",
+      );
+      return;
+    }
     try {
       await enviarMensagem(activeContact, text);
       await loadMessages();
@@ -91,12 +109,67 @@ export default function ChatPage() {
   };
 
   const showSafetyNumber = async () => {
-    setSafety({ open: true, value: "" });
+    const contact = activeContact;
+    setSafety({
+      open: true,
+      value: "",
+      contact,
+      verified: false,
+      previouslyVerified: false,
+    });
     try {
-      const value = await buscarSafetyNumber(activeContact);
-      setSafety({ open: true, value });
+      const result = await buscarSafetyNumber(contact);
+      setSafety({
+        open: true,
+        value: result.value,
+        contact,
+        verified: result.verified,
+        previouslyVerified: result.previouslyVerified,
+      });
     } catch (error) {
-      setSafety({ open: false, value: "" });
+      setSafety({
+        open: false,
+        value: "",
+        contact,
+        verified: false,
+        previouslyVerified: false,
+      });
+      showNotice(error.message, "error");
+    }
+  };
+
+  const confirmSafetyNumber = async (safetyNumber) => {
+    try {
+      await confirmarSafetyNumber(safety.contact, safetyNumber);
+      setSafety((current) => ({
+        ...current,
+        verified: true,
+        previouslyVerified: true,
+      }));
+      showNotice("Safety Number comparado e confirmado neste dispositivo.", "success");
+    } catch (error) {
+      showNotice(error.message, "error");
+    }
+  };
+
+  const confirmIdentityRetrust = async (fingerprint) => {
+    const contact = retrustContact;
+    await reconfiarIdentidade(contact, fingerprint);
+    setRetrustContact("");
+    setSafety({
+      open: false,
+      value: "",
+      contact,
+      verified: false,
+      previouslyVerified: false,
+    });
+    showNotice(
+      "Nova identidade fixada. Aguarde o handshake e compare novamente o Safety Number.",
+      "warning",
+    );
+    try {
+      await iniciarChat(contact);
+    } catch (error) {
       showNotice(error.message, "error");
     }
   };
@@ -150,12 +223,21 @@ export default function ChatPage() {
         messages={messages}
         onSend={send}
         onSafetyNumber={showSafetyNumber}
+        onRetrustIdentity={() => setRetrustContact(activeContact)}
+      />
+      <IdentityRetrustDialog
+        open={Boolean(retrustContact)}
+        contact={retrustContact}
+        onConfirm={confirmIdentityRetrust}
+        onClose={() => setRetrustContact("")}
       />
       <SafetyNumberDialog
         open={safety.open}
-        owner={username}
-        contact={activeContact}
+        contact={safety.contact}
         safetyNumber={safety.value}
+        verified={safety.verified}
+        previouslyVerified={safety.previouslyVerified}
+        onConfirm={confirmSafetyNumber}
         onClose={() => setSafety({ ...safety, open: false })}
       />
       <Snackbar

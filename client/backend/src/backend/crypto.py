@@ -168,6 +168,30 @@ class IdentityKeyManager:
         )
         return signature
 
+    def sign_handshake_payload(self, identity_private_key, payload: bytes) -> bytes:
+        return identity_private_key.sign(payload, ec.ECDSA(hashes.SHA256()))
+
+    def verify_handshake_payload(
+        self,
+        peer_identity_public_key_pem: bytes,
+        payload: bytes,
+        signature: bytes,
+    ) -> bool:
+        try:
+            peer_identity_pub = serialization.load_pem_public_key(peer_identity_public_key_pem)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Chave pública de identidade inválida no handshake.") from exc
+        if (
+            not isinstance(peer_identity_pub, ec.EllipticCurvePublicKey)
+            or not isinstance(peer_identity_pub.curve, ec.SECP384R1)
+        ):
+            raise ValueError("A identidade do handshake deve usar a curva SECP384R1.")
+        try:
+            peer_identity_pub.verify(signature, payload, ec.ECDSA(hashes.SHA256()))
+            return True
+        except InvalidSignature as exc:
+            raise ValueError("Assinatura ECDSA inválida no handshake.") from exc
+
     def verify_ephemeral_key(
         self,
         peer_identity_public_key_pem: bytes,
@@ -235,11 +259,24 @@ class ECDHManager:
 
     def load_public_key(self, pem_bytes: bytes):
         """Carrega a chave pública recebida do servidor."""
-        public_key = serialization.load_pem_public_key(pem_bytes)
+        try:
+            public_key = serialization.load_pem_public_key(pem_bytes)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Chave pública efêmera ECDH inválida.") from exc
+        if (
+            not isinstance(public_key, ec.EllipticCurvePublicKey)
+            or not isinstance(public_key.curve, ec.SECP384R1)
+        ):
+            raise ValueError("A chave efêmera ECDH deve usar a curva SECP384R1.")
         SecurityAuditor.log_step("ECDH", "Chave pública do destinatário importada com sucesso.")
         return public_key
 
-    def derive_sym_key(self, my_private_key, peer_public_key) -> bytes:
+    def derive_sym_key(
+        self,
+        my_private_key,
+        peer_public_key,
+        transcript_hash: bytes | None = None,
+    ) -> bytes:
         """
         Cruza a chave privada local com a pública do destinatário.
         Usa HKDF para gerar uma chave simétrica de 256 bits para o Serpent.
@@ -261,14 +298,15 @@ class ECDHManager:
         derived_key = HKDF(
             algorithm=hashes.SHA256(),
             length=32, # 256 bits
-            salt=None,
-            info=b'shed-session-key', # Contexto para evitar reuso acidental de chaves
+            salt=transcript_hash,
+            info=b"shed-session-key-v2",
         ).derive(shared_secret)
 
         SecurityAuditor.log_step(
             "SERPENT",
-            "Chave de sessão de 256 bits gerada via HKDF-SHA256.",
-            "Contexto (info)  : 'shed-session-key'\n"
+            "Chave de sessão de 256 bits derivada via HKDF-SHA256.",
+            "Contexto (info)  : 'shed-session-key-v2'\n"
+            f"Transcript hash  : {SecurityAuditor.fingerprint(transcript_hash or b'')}\n"
             f"Fingerprint      : {SecurityAuditor.fingerprint(derived_key)}\n"
             "Confira          : este fingerprint deve ser IGUAL nos terminais dos dois contatos.",
         )

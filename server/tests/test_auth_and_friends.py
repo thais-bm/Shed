@@ -1,6 +1,8 @@
 import json
 
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
@@ -10,6 +12,14 @@ import server
 import server.database as database_module
 from server.auth import AuthenticationRateLimiter, INSECURE_DEVELOPMENT_SECRET
 from server.database import RelayDatabase
+
+
+def _identity_public_key_pem() -> str:
+    public_key = ec.generate_private_key(ec.SECP384R1()).public_key()
+    return public_key.public_bytes(
+        serialization.Encoding.PEM,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    ).decode("utf-8")
 
 
 @pytest.fixture()
@@ -45,13 +55,17 @@ def test_login_uses_same_error_for_unknown_user_and_wrong_password(client):
     assert unknown_user.json() == wrong_password.json()
 
 
-def test_login_and_oauth_token_share_ip_and_username_limits(client, monkeypatch):
+def test_login_rate_limit_counts_failures_not_successes(client, monkeypatch):
     client.post(
         "/auth/register",
         json={"username": "known-user", "password": "correct-password"},
     )
     monkeypatch.setattr(server, "authentication_rate_limiter", AuthenticationRateLimiter(2, 60))
 
+    success = client.post(
+        "/auth/login",
+        json={"username": "known-user", "password": "correct-password"},
+    )
     unknown_user = client.post(
         "/auth/login",
         json={"username": "missing-user", "password": "wrong-password"},
@@ -65,12 +79,13 @@ def test_login_and_oauth_token_share_ip_and_username_limits(client, monkeypatch)
         data={"username": "known-user", "password": "correct-password"},
     )
 
+    assert success.status_code == 200
     assert unknown_user.status_code == wrong_password.status_code == 401
     assert limited.status_code == 429
     assert limited.headers["retry-after"]
 
 
-def test_register_is_rate_limited_by_ip_and_username(client, monkeypatch):
+def test_register_is_rate_limited_by_ip(client, monkeypatch):
     monkeypatch.setattr(server, "authentication_rate_limiter", AuthenticationRateLimiter(2, 60))
 
     first = client.post(
@@ -90,14 +105,12 @@ def test_register_is_rate_limited_by_ip_and_username(client, monkeypatch):
     assert limited.status_code == 429
 
 
-def test_rate_limit_tracks_username_across_client_ips():
+def test_rate_limit_does_not_lock_username_across_client_ips():
     limiter = AuthenticationRateLimiter(max_attempts=1, window_seconds=60)
     limiter.check("192.0.2.1", "same-user")
+    limiter.record_failure("192.0.2.1")
 
-    with pytest.raises(HTTPException) as exc_info:
-        limiter.check("192.0.2.2", "same-user")
-
-    assert exc_info.value.status_code == 429
+    limiter.check("192.0.2.2", "same-user")
 
 
 @pytest.mark.parametrize(
@@ -122,7 +135,7 @@ def test_register_and_login_flow(client: TestClient):
         json={
             "username": "Alice",
             "password": "super-secret-password",
-            "public_identity_key": "PEM_KEY_ALICE",
+            "public_identity_key": _identity_public_key_pem(),
         },
     )
     assert reg_res.status_code == 201
@@ -157,12 +170,12 @@ def test_search_and_friendship_crud(client: TestClient):
     # Registra Alice e Bob
     alice_token = client.post(
         "/auth/register",
-        json={"username": "alice", "password": "password123"},
+        json={"username": "alice", "password": "password1234"},
     ).json()["access_token"]
 
     bob_token = client.post(
         "/auth/register",
-        json={"username": "bob", "password": "password123"},
+        json={"username": "bob", "password": "password1234"},
     ).json()["access_token"]
 
     alice_headers = {"Authorization": f"Bearer {alice_token}"}
@@ -206,12 +219,12 @@ def test_websocket_auth_and_offline_queue(client: TestClient, monkeypatch, tmp_p
 
     alice_token = client.post(
         "/auth/register",
-        json={"username": "alice", "password": "password123"},
+        json={"username": "alice", "password": "password1234"},
     ).json()["access_token"]
 
     bob_token = client.post(
         "/auth/register",
-        json={"username": "bob", "password": "password123"},
+        json={"username": "bob", "password": "password1234"},
     ).json()["access_token"]
 
     # 1. Tentativa de conexão sem token para usuário registrado deve fechar com 1008
@@ -331,6 +344,17 @@ def test_websocket_auth_and_offline_queue(client: TestClient, monkeypatch, tmp_p
         }
         ws_bob.send_text(json.dumps(reply))
         assert json.loads(ws_alice.receive_text()) == reply
+
+        confirmation = {
+            "type": "KEY_EXCHANGE_CONFIRM",
+            "from": "bob",
+            "to": "alice",
+            "role": "responder",
+            "transcript_hash": "ab" * 32,
+            "confirmation": "cd" * 32,
+        }
+        ws_bob.send_text(json.dumps(confirmation))
+        assert json.loads(ws_alice.receive_text()) == confirmation
 
         new_init = {**init, "public_key": "chave-efemera-2"}
         ws_alice.send_text(json.dumps(new_init))
@@ -504,11 +528,11 @@ def test_websocket_refuses_new_offline_message_when_queue_is_full(client, monkey
 
     alice_token = client.post(
         "/auth/register",
-        json={"username": "alice", "password": "password123"},
+        json={"username": "alice", "password": "password1234"},
     ).json()["access_token"]
     bob_token = client.post(
         "/auth/register",
-        json={"username": "bob", "password": "password123"},
+        json={"username": "bob", "password": "password1234"},
     ).json()["access_token"]
     client.post("/friends/request/bob", headers={"Authorization": f"Bearer {alice_token}"})
     client.post("/friends/accept/alice", headers={"Authorization": f"Bearer {bob_token}"})
@@ -543,7 +567,7 @@ def test_http_and_websocket_size_limits(client):
 
     token = client.post(
         "/auth/register",
-        json={"username": "alice", "password": "password123"},
+        json={"username": "alice", "password": "password1234"},
     ).json()["access_token"]
     oversized_envelope = {
         "type": "CHAT_MESSAGE",
@@ -576,13 +600,13 @@ def test_http_and_websocket_size_limits(client):
 def test_register_rejects_username_over_limit(client):
     response = client.post(
         "/auth/register",
-        json={"username": "a" * 33, "password": "password123"},
+        json={"username": "a" * 33, "password": "password1234"},
     )
     assert response.status_code == 422
 
     token = client.post(
         "/auth/register",
-        json={"username": "alice", "password": "password123"},
+        json={"username": "alice", "password": "password1234"},
     ).json()["access_token"]
     invalid_friend_path = client.post(
         f"/friends/request/{'a' * 33}",
@@ -601,7 +625,7 @@ def test_websocket_rejects_username_over_limit(client):
 def test_websocket_rejects_binary_frame_without_server_error(client):
     token = client.post(
         "/auth/register",
-        json={"username": "alice", "password": "password123"},
+        json={"username": "alice", "password": "password1234"},
     ).json()["access_token"]
 
     with pytest.raises(WebSocketDisconnect) as exc_info:

@@ -1,8 +1,11 @@
 # client/backend/src/backend/routes.py
+import hmac
 import json
 from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from fastapi.security import OAuth2PasswordRequestForm
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 
 from .audit import SecurityAuditor
 from .limits import MAX_USERNAME_LENGTH, MIN_USERNAME_LENGTH, USERNAME_PATTERN
@@ -14,7 +17,13 @@ from .local_auth import (
     require_authenticated_user,
 )
 from .relay_client import relay_request, send_handshake_init
-from .state import AuthCredentialsPayload, MessagePayload, state
+from .state import (
+    AuthCredentialsPayload,
+    IdentityFingerprintConfirmationPayload,
+    MessagePayload,
+    SafetyNumberVerificationPayload,
+    state,
+)
 from .storage import LocalStorage
 
 auth_router = APIRouter(prefix="/auth", tags=["Autenticação"])
@@ -28,6 +37,36 @@ UsernamePath = Annotated[
         pattern=USERNAME_PATTERN,
     ),
 ]
+
+
+async def _fetch_current_peer_identity_key(
+    contato: str,
+    headers: dict[str, str],
+) -> str:
+    data = await relay_request(
+        "GET",
+        f"/users/{contato}/identity-key",
+        headers=headers,
+    )
+    public_key_pem = data.get("public_identity_key")
+    if not isinstance(public_key_pem, str):
+        raise HTTPException(status_code=502, detail="O relé retornou uma chave de identidade inválida.")
+    try:
+        public_key = serialization.load_pem_public_key(public_key_pem.encode("utf-8"))
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="O relé retornou uma chave de identidade inválida.",
+        ) from exc
+    if not isinstance(public_key, ec.EllipticCurvePublicKey) or not isinstance(
+        public_key.curve,
+        ec.SECP384R1,
+    ):
+        raise HTTPException(
+            status_code=502,
+            detail="A chave de identidade do contato não é EC SECP384R1.",
+        )
+    return public_key_pem.strip()
 
 
 # =============================================================================
@@ -105,8 +144,6 @@ async def remover_amigo(
     sessao = state.active_sessions.pop(contato_limpo, None)
     if sessao:
         sessao.close()
-    state.pending_handshake_messages.pop(contato_limpo, None)
-    state.pending_incoming_ciphertexts.pop(contato_limpo, None)
     return res
 
 
@@ -142,9 +179,8 @@ async def enviar_mensagem(
     current_user: str = Depends(require_authenticated_user),
 ):
     """
-    Cifra o texto com Serpent + HMAC e envia pelo Relé.
-    - Se o contato estiver offline mas a sessão E2EE já existir: envia para a fila Store-and-Forward do Relé.
-    - Se a sessão E2EE ainda não existir: inicia o handshake ECDH e agenda o envio automático!
+    Exige handshake concluído e Safety Number confirmado antes de cifrar e enviar.
+    Mensagens não são enfileiradas em claro enquanto o handshake está pendente.
     """
     if not state.relay_websocket:
         raise HTTPException(status_code=503, detail="Sem conexão com o relé.")
@@ -155,18 +191,27 @@ async def enviar_mensagem(
     if not sessao or not sessao.is_established:
         if not sessao:
             await send_handshake_init(contato, current_user)
-        state.pending_handshake_messages.setdefault(contato, []).append(payload.text)
-        LocalStorage(current_user).save_message(
-            contact_username=contato,
-            is_sender=True,
-            content=payload.text,
+        raise HTTPException(
+            status_code=428,
+            detail="Conclua o handshake e confirme o Safety Number antes de enviar mensagens.",
         )
-        return {
-            "status": (
-                f"Aguardando handshake ECDH com '{contato}'. "
-                "A mensagem será cifrada e enviada automaticamente assim que o handshake concluir!"
-            )
-        }
+
+    if state.local_storage_key is None:
+        raise HTTPException(status_code=409, detail="O cofre local está bloqueado.")
+    db = LocalStorage(current_user)
+    try:
+        is_verified, _ = db.get_safety_number_verification(
+            contato,
+            sessao.get_safety_number(),
+            state.local_storage_key,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if not is_verified:
+        raise HTTPException(
+            status_code=428,
+            detail="Compare e confirme o Safety Number antes de enviar mensagens.",
+        )
 
     mensagem = {
         "type": "CHAT_MESSAGE",
@@ -176,7 +221,10 @@ async def enviar_mensagem(
     }
     await state.relay_websocket.send(json.dumps(mensagem))
 
-    LocalStorage(current_user).save_message(contact_username=contato, is_sender=True, content=payload.text)
+    LocalStorage(
+        current_user,
+        local_storage_key=state.local_storage_key,
+    ).save_message(contact_username=contato, is_sender=True, content=payload.text)
     return {"status": "Mensagem cifrada e enviada."}
 
 
@@ -190,9 +238,107 @@ async def obter_safety_number(
     if not sessao or not sessao.is_established:
         raise HTTPException(status_code=400, detail="Sessão não estabelecida.")
     try:
-        return {"safety_number": sessao.get_safety_number()}
+        if state.local_storage_key is None:
+            raise ValueError("O cofre local está bloqueado.")
+        safety_number = sessao.get_safety_number()
+        verified, previously_verified = LocalStorage(current_user).get_safety_number_verification(
+            contato.strip().lower(),
+            safety_number,
+            state.local_storage_key,
+        )
+        return {
+            "safety_number": safety_number,
+            "verified": verified,
+            "previously_verified": previously_verified,
+        }
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@chat_router.post("/safety-number/{contato}/verify")
+async def verify_safety_number(
+    contato: UsernamePath,
+    payload: SafetyNumberVerificationPayload,
+    current_user: str = Depends(require_authenticated_user),
+):
+    sessao = state.active_sessions.get(contato.strip().lower())
+    if not sessao or not sessao.is_established:
+        raise HTTPException(status_code=400, detail="Sessão não estabelecida.")
+    if state.local_storage_key is None:
+        raise HTTPException(status_code=409, detail="O cofre local está bloqueado.")
+
+    try:
+        current_safety_number = sessao.get_safety_number()
+        if not hmac.compare_digest(payload.safety_number, current_safety_number):
+            raise HTTPException(
+                status_code=409,
+                detail="O Safety Number mudou. Atualize e compare o código novamente.",
+            )
+        db = LocalStorage(current_user)
+        db.get_safety_number_verification(
+            contato.strip().lower(),
+            current_safety_number,
+            state.local_storage_key,
+        )
+        db.record_safety_number_verification(
+            contato.strip().lower(),
+            current_safety_number,
+            state.local_storage_key,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    return {"verified": True}
+
+
+@chat_router.get("/identity-fingerprint/{contato}")
+async def obter_fingerprint_identidade(
+    contato: UsernamePath,
+    current_user: str = Depends(require_authenticated_user),
+    headers: dict[str, str] = Depends(get_relay_auth_headers),
+):
+    public_key_pem = await _fetch_current_peer_identity_key(contato.strip().lower(), headers)
+    return {"fingerprint": SecurityAuditor.fingerprint(public_key_pem)}
+
+
+@chat_router.post("/retrust/{contato}")
+async def reconfiar_identidade(
+    contato: UsernamePath,
+    payload: IdentityFingerprintConfirmationPayload,
+    current_user: str = Depends(require_authenticated_user),
+    headers: dict[str, str] = Depends(get_relay_auth_headers),
+):
+    contato_limpo = contato.strip().lower()
+    public_key_pem = await _fetch_current_peer_identity_key(contato_limpo, headers)
+    current_fingerprint = SecurityAuditor.fingerprint(public_key_pem)
+    if not hmac.compare_digest(payload.fingerprint.upper(), current_fingerprint):
+        raise HTTPException(
+            status_code=409,
+            detail="A chave de identidade mudou desde a comparação. Compare o fingerprint atual novamente.",
+        )
+
+    try:
+        if state.local_storage_key is None:
+            raise HTTPException(status_code=409, detail="O cofre local está bloqueado.")
+        LocalStorage(
+            current_user,
+            local_storage_key=state.local_storage_key,
+        ).replace_pinned_contact_identity(
+            contato_limpo,
+            public_key_pem,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    sessao = state.active_sessions.pop(contato_limpo, None)
+    if sessao:
+        sessao.close()
+    return {
+        "status": "Identidade atualizada após confirmação manual do fingerprint.",
+        "fingerprint": current_fingerprint,
+    }
 
 
 @chat_router.get("/history/{contato}")
@@ -201,7 +347,12 @@ async def obter_historico(
     current_user: str = Depends(require_authenticated_user),
 ):
     """O React chama esta rota para carregar as mensagens antigas da tela."""
-    historico = LocalStorage(current_user).get_chat_history(contato.strip().lower())
+    if state.local_storage_key is None:
+        raise HTTPException(status_code=409, detail="O cofre local está bloqueado.")
+    historico = LocalStorage(
+        current_user,
+        local_storage_key=state.local_storage_key,
+    ).get_chat_history(contato.strip().lower())
     return {"history": historico}
 
 

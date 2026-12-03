@@ -40,6 +40,24 @@ class MessagePayload(BaseModel):
         return value
 
 
+class SafetyNumberVerificationPayload(BaseModel):
+    safety_number: str = Field(
+        ...,
+        min_length=35,
+        max_length=35,
+        pattern=r"^\d{5}(?: \d{5}){5}$",
+    )
+
+
+class IdentityFingerprintConfirmationPayload(BaseModel):
+    fingerprint: str = Field(
+        ...,
+        min_length=19,
+        max_length=19,
+        pattern=r"^[A-Fa-f0-9]{4}(?: [A-Fa-f0-9]{4}){3}$",
+    )
+
+
 class AuthCredentialsPayload(BaseModel):
     username: str = Field(
         ...,
@@ -59,16 +77,13 @@ class ClientState:
     def __init__(self) -> None:
         self.username: str | None = None
         self.relay_jwt_token: str | None = None
+        self.local_api_token: str | None = None
         self.local_storage_key: bytes | None = None
         self.identity_private_key = None
         self.identity_public_key_pem: str | None = None
 
         # Mapeia: username_do_contato -> Instância de SecureSession
         self.active_sessions: dict[str, SecureSession] = {}
-        # Fila local de mensagens aguardando término do handshake ECDH
-        self.pending_handshake_messages: dict[str, list[str]] = {}
-        # Fila local de payloads cifrados recebidos enquanto o handshake ainda estava em andamento
-        self.pending_incoming_ciphertexts: dict[str, list[str]] = {}
 
         # Conexão e tarefa de background do WebSocket com o Relé
         self.relay_websocket = None
@@ -78,8 +93,6 @@ class ClientState:
         for session in self.active_sessions.values():
             session.close()
         self.active_sessions.clear()
-        self.pending_handshake_messages.clear()
-        self.pending_incoming_ciphertexts.clear()
 
 
 state = ClientState()

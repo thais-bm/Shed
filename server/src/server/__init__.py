@@ -1,6 +1,8 @@
+import asyncio
 import json
 import os
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Annotated
 
 from fastapi import (
@@ -23,13 +25,14 @@ from .auth import (
     DUMMY_PASSWORD_HASH,
     authentication_rate_limiter,
     create_access_token,
+    decode_access_token,
     get_current_user,
     hash_password,
+    oauth2_scheme,
     validate_jwt_secret,
-    verify_access_token,
     verify_password,
 )
-from .database import RelayDatabase
+from .database import RelayDatabase, get_db
 from .limits import (
     MAX_ENVELOPE_BYTES,
     MAX_HTTP_BODY_BYTES,
@@ -45,6 +48,7 @@ from .schemas import (
     RegisterRequest,
     TokenResponse,
     UserPublic,
+    IdentityKeyUpdateRequest,
 )
 from .runtime import is_production, trusted_proxy_ips
 from .transport import ProductionTransportMiddleware
@@ -98,12 +102,8 @@ UsernamePath = Annotated[str, Path(min_length=3, max_length=32, pattern=USERNAME
 
 connections: dict[str, WebSocket] = {}
 CLIENT_ENVELOPE_TYPES = frozenset(
-    {"KEY_EXCHANGE_INIT", "KEY_EXCHANGE_REPLY", "CHAT_MESSAGE"}
+    {"KEY_EXCHANGE_INIT", "KEY_EXCHANGE_REPLY", "KEY_EXCHANGE_CONFIRM", "CHAT_MESSAGE"}
 )
-
-
-def get_db() -> RelayDatabase:
-    return RelayDatabase()
 
 
 @app.get("/", tags=["Status & Auditoria"])
@@ -121,6 +121,8 @@ async def relay_audit_log(
     current_user: str = Depends(get_current_user),
 ) -> dict[str, object]:
     """Retorna o histórico de auditoria do Servidor Relé (visão da rede Zero-Knowledge)."""
+    if is_production():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found.")
     return {"username": current_user, "relay_audit_log": RelayAuditor.get_history()}
 
 
@@ -139,10 +141,11 @@ async def register_user(
     db: RelayDatabase = Depends(get_db),
 ) -> TokenResponse:
     username = payload.username.strip().lower()
+    client_ip = request.client.host if request.client else "unknown"
     authentication_rate_limiter.check(
-        request.client.host if request.client else "unknown",
-        username,
+        client_ip,
     )
+    authentication_rate_limiter.record_attempt(client_ip)
     pwd_hash = hash_password(payload.password)
 
     try:
@@ -218,11 +221,16 @@ async def login_user(
     db: RelayDatabase = Depends(get_db),
 ) -> TokenResponse:
     """Login via JSON (utilizado pela API local e clientes externos)."""
-    authentication_rate_limiter.check(
-        request.client.host if request.client else "unknown",
-        payload.username,
-    )
-    return _authenticate_and_issue_token(payload.username, payload.password, db)
+    client_ip = request.client.host if request.client else "unknown"
+    authentication_rate_limiter.check(client_ip)
+    try:
+        result = _authenticate_and_issue_token(payload.username, payload.password, db)
+    except HTTPException as exc:
+        if exc.status_code == status.HTTP_401_UNAUTHORIZED:
+            authentication_rate_limiter.record_failure(client_ip)
+        raise
+    authentication_rate_limiter.clear_ip(client_ip)
+    return result
 
 
 @app.post("/auth/token", response_model=TokenResponse, include_in_schema=False)
@@ -232,11 +240,32 @@ async def login_swagger_oauth2(
     db: RelayDatabase = Depends(get_db),
 ) -> TokenResponse:
     """Endpoint OAuth2 interno acionado pelo botão 'Authorize' (Username + Password) do Swagger UI."""
-    authentication_rate_limiter.check(
-        request.client.host if request.client else "unknown",
-        form_data.username,
-    )
-    return _authenticate_and_issue_token(form_data.username, form_data.password, db)
+    client_ip = request.client.host if request.client else "unknown"
+    authentication_rate_limiter.check(client_ip)
+    try:
+        result = _authenticate_and_issue_token(form_data.username, form_data.password, db)
+    except HTTPException as exc:
+        if exc.status_code == status.HTTP_401_UNAUTHORIZED:
+            authentication_rate_limiter.record_failure(client_ip)
+        raise
+    authentication_rate_limiter.clear_ip(client_ip)
+    return result
+
+
+@app.post("/auth/logout", tags=["Autenticação"])
+async def logout_user(
+    token: str = Depends(oauth2_scheme),
+    current_user: str = Depends(get_current_user),
+    db: RelayDatabase = Depends(get_db),
+) -> dict[str, str]:
+    claims = decode_access_token(token, db)
+    if claims is None:
+        raise HTTPException(status_code=401, detail="Token inválido ou revogado.")
+    db.revoke_token(claims["jti"], claims["exp"])
+    connection = connections.get(current_user)
+    if connection is not None:
+        await connection.close(code=1008, reason="Token revogado")
+    return {"status": "Token revogado."}
 
 
 # =============================================================================
@@ -277,6 +306,18 @@ async def get_user_identity_key(
         "public_identity_key": user["public_identity_key"],
         "created_at": user["created_at"],
     }
+
+
+@app.put("/users/me/identity-key", tags=["Amigos & Descoberta"])
+async def rotate_identity_key(
+    payload: IdentityKeyUpdateRequest,
+    current_user: str = Depends(get_current_user),
+    db: RelayDatabase = Depends(get_db),
+) -> dict[str, str]:
+    if not db.update_user_identity_key(current_user, payload.public_identity_key):
+        raise HTTPException(status_code=404, detail="Usuário não encontrado.")
+    RelayAuditor.log_step("AUTH", f"Chave pública de identidade atualizada para '{current_user}'.")
+    return {"status": "Chave pública de identidade atualizada."}
 
 
 @app.get("/friends", response_model=FriendsListResponse, tags=["Amigos & Descoberta"])
@@ -405,7 +446,8 @@ async def relay(
     token = token.strip() if separator and scheme.lower() == "bearer" else ""
 
     # Toda conexão exige um JWT válido emitido para uma conta registrada
-    token_username = verify_access_token(token) if token else None
+    claims = decode_access_token(token, db) if token else None
+    token_username = claims.get("sub") if claims else None
     if token_username != username or db.get_user(username) is None:
         RelayAuditor.log_step(
             "WS",
@@ -446,7 +488,18 @@ async def relay(
                 )
 
         while True:
-            websocket_message = await websocket.receive()
+            token_expiry = int(claims["exp"])
+            remaining = token_expiry - int(datetime.now(timezone.utc).timestamp())
+            if remaining <= 0 or db.is_token_revoked(claims["jti"]):
+                await websocket.close(code=1008, reason="Token expirado ou revogado")
+                return
+            try:
+                websocket_message = await asyncio.wait_for(
+                    websocket.receive(),
+                    timeout=min(remaining, 30),
+                )
+            except asyncio.TimeoutError:
+                continue
             if websocket_message["type"] == "websocket.disconnect":
                 raise WebSocketDisconnect(
                     websocket_message.get("code", 1000),

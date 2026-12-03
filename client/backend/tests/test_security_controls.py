@@ -6,16 +6,21 @@ Servem como evidência direta dos pilares exigidos no projeto.
 import asyncio
 import base64
 import json
+import time
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from backend import relay_client, serpent_enc
 from backend.api import app
 from backend.audit import SecurityAuditor
 from backend.crypto import IdentityKeyManager, PasswordKeyDeriver
+from backend import local_auth
+from backend.local_auth import get_relay_auth_headers, require_authenticated_user
 from backend.session import ROTATION_EPOCH_LENGTH, ROTATION_PACKET_MAGIC, SecureSession
 from backend.state import state
+from backend.storage import LocalStorage
 
 
 def _make_fake_jwt(subject: str) -> str:
@@ -81,6 +86,7 @@ def test_relay_handler_recusa_handshake_sem_assinatura(tmp_path, monkeypatch):
     monkeypatch.setattr(state, "username", "bob")
     monkeypatch.setattr(state, "identity_private_key", bob_priv)
     monkeypatch.setattr(state, "identity_public_key_pem", bob_pub_pem)
+    monkeypatch.setattr(state, "local_storage_key", b"b" * 32)
     monkeypatch.setattr(state, "active_sessions", {})
 
     async def alice_identity(_):
@@ -89,7 +95,14 @@ def test_relay_handler_recusa_handshake_sem_assinatura(tmp_path, monkeypatch):
     monkeypatch.setattr(relay_client, "fetch_and_pin_peer_identity_key", alice_identity)
 
     attacker = SecureSession()
-    unsigned_envelope = {"public_key": attacker.get_public_key().decode("utf-8")}
+    unsigned_envelope = {
+        "type": "KEY_EXCHANGE_INIT",
+        "from": "alice",
+        "to": "bob",
+        "public_key": attacker.get_public_key().decode("utf-8"),
+        "nonce": "00" * 32,
+        "timestamp": int(time.time()),
+    }
 
     with pytest.raises(ValueError, match="Assinatura ECDSA ausente"):
         asyncio.run(relay_client._handle_key_exchange_init(None, "alice", unsigned_envelope))
@@ -175,6 +188,7 @@ def test_rotas_locais_exigem_token_do_usuario_ativo(monkeypatch, method, path, b
 
     monkeypatch.setattr(state, "username", "alice")
     monkeypatch.setattr(state, "relay_jwt_token", alice_token)
+    monkeypatch.setattr(state, "local_api_token", "local-token-alice")
 
     client = TestClient(app)
 
@@ -199,11 +213,73 @@ def test_audit_log_local_aceita_token_valido(monkeypatch):
     alice_token = _make_fake_jwt("alice")
     monkeypatch.setattr(state, "username", "alice")
     monkeypatch.setattr(state, "relay_jwt_token", alice_token)
+    monkeypatch.setattr(state, "local_api_token", "local-token-alice")
 
     client = TestClient(app)
-    res = client.get("/chat/audit-log", headers={"Authorization": f"Bearer {alice_token}"})
+    res = client.get(
+        "/chat/audit-log",
+        headers={"Authorization": "Bearer local-token-alice"},
+    )
     assert res.status_code == 200
     assert res.json()["username"] == "alice"
+    relay_res = client.get(
+        "/chat/audit-log",
+        headers={"Authorization": f"Bearer {alice_token}"},
+    )
+    assert relay_res.status_code == 401
+
+
+def test_proxy_uses_backend_relay_jwt_after_local_auth(monkeypatch):
+    monkeypatch.setattr(state, "username", "alice")
+    monkeypatch.setattr(state, "local_api_token", "local-token-alice")
+    monkeypatch.setattr(state, "relay_jwt_token", "relay-jwt-alice")
+
+    headers = get_relay_auth_headers("local-token-alice")
+
+    assert headers == {"Authorization": "Bearer relay-jwt-alice"}
+
+
+def test_login_returns_local_token_without_exposing_relay_jwt(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(state, "username", None)
+    monkeypatch.setattr(state, "local_storage_key", None)
+    monkeypatch.setattr(state, "identity_private_key", None)
+    monkeypatch.setattr(state, "identity_public_key_pem", None)
+    monkeypatch.setattr(state, "relay_jwt_token", None)
+    monkeypatch.setattr(state, "local_api_token", None)
+    salt = PasswordKeyDeriver.generate_salt()
+    local_key, _ = PasswordKeyDeriver.derive_master_keys(
+        "alice",
+        "Long test password!",
+        salt=salt,
+    )
+    manager = IdentityKeyManager()
+    private_key, public_key = manager.generate_identity_key_pair()
+    public_pem = manager.export_public_key(public_key).decode("utf-8")
+    LocalStorage("alice").save_my_identity(
+        manager.export_private_key(private_key, local_storage_key=local_key),
+        public_pem,
+        kdf_salt=salt,
+    )
+
+    async def fake_relay_request(*args, **kwargs):
+        return {"access_token": "relay-jwt-secret"}
+
+    async def fake_restart_listener():
+        return None
+
+    monkeypatch.setattr(local_auth, "relay_request", fake_relay_request)
+    monkeypatch.setattr(local_auth, "restart_relay_listener", fake_restart_listener)
+
+    result = asyncio.run(local_auth.perform_local_login("alice", "Long test password!"))
+
+    assert result["access_token"] == state.local_api_token
+    assert result["access_token"] != state.relay_jwt_token
+    assert state.relay_jwt_token == "relay-jwt-secret"
+    assert require_authenticated_user(result["access_token"]) == "alice"
+    with pytest.raises(HTTPException) as exc_info:
+        require_authenticated_user("relay-jwt-secret")
+    assert exc_info.value.status_code == 401
 
 
 # =============================================================================

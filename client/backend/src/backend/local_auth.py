@@ -46,14 +46,14 @@ def require_authenticated_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    if not state.username or not state.relay_jwt_token:
+    if not state.username or not state.local_api_token:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Nenhum usuário autenticado nesta instância local. Faça login em /auth/login.",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    if secrets.compare_digest(token, state.relay_jwt_token):
+    if secrets.compare_digest(token, state.local_api_token):
         return state.username
 
     token_subject = _extract_jwt_subject(token)
@@ -72,7 +72,13 @@ def require_authenticated_user(
 
 def get_relay_auth_headers(token: str | None = Depends(oauth2_scheme)) -> dict[str, str]:
     require_authenticated_user(token)
-    return {"Authorization": f"Bearer {token}"}
+    if not state.relay_jwt_token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token do relé indisponível. Faça login novamente.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return {"Authorization": f"Bearer {state.relay_jwt_token}"}
 
 
 def _normalize_username(username: str) -> str:
@@ -84,7 +90,7 @@ def _normalize_username(username: str) -> str:
 
 def _token_response(status_message: str, **extra) -> dict:
     return {
-        "access_token": state.relay_jwt_token,
+        "access_token": state.local_api_token,
         "token_type": "bearer",
         "username": state.username,
         "status": status_message,
@@ -135,6 +141,7 @@ async def register_local_account(payload: AuthCredentialsPayload) -> dict:
     state.identity_private_key = priv_key
     state.identity_public_key_pem = pub_pem
     state.relay_jwt_token = token_data["access_token"]
+    state.local_api_token = secrets.token_urlsafe(32)
 
     await restart_relay_listener()
     return _token_response("Conta registrada com Split-Key e Identidade ECDSA.", public_identity_key=pub_pem)
@@ -184,6 +191,10 @@ async def perform_local_login(username: str, password: str) -> dict:
         "/auth/login",
         json_body={"username": clean_username, "password": relay_login_secret},
     )
+    LocalStorage(
+        clean_username,
+        local_storage_key=local_storage_key,
+    ).encrypt_legacy_history()
 
     # Só altera o estado depois que o relé confirmou o login (evita estado parcial em caso de erro)
     state.clear_sessions()
@@ -192,6 +203,7 @@ async def perform_local_login(username: str, password: str) -> dict:
     state.identity_private_key = identity_private_key
     state.identity_public_key_pem = identity_public_key_pem
     state.relay_jwt_token = token_data["access_token"]
+    state.local_api_token = secrets.token_urlsafe(32)
 
     await restart_relay_listener()
     return _token_response("Login realizado, cofre local desbloqueado e mensagens offline sincronizadas.")
@@ -204,6 +216,10 @@ async def logout_offline_mode(current_user: str) -> dict:
     await stop_relay_listener()
     state.clear_sessions()
     state.relay_jwt_token = None
+    state.local_api_token = None
+    state.local_storage_key = None
+    state.identity_private_key = None
+    state.identity_public_key_pem = None
     return {
         "status": f"Usuário '{current_user}' desconectado do Relé (Modo Offline ativo).",
         "online": False,

@@ -19,6 +19,7 @@ Como rodar na apresentação (recomendado rodar um bloco por vez para narrar com
 import base64
 from contextlib import contextmanager
 import json
+import os
 import sqlite3
 import textwrap
 import time
@@ -26,7 +27,7 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import serpent_enc
+from backend import relay_client, serpent_enc
 from backend.api import app
 from backend.audit import SecurityAuditor
 from backend.crypto import IdentityKeyManager, PasswordKeyDeriver
@@ -130,10 +131,75 @@ def _estabelecer_par_assinado(alice_id=None, bob_id=None, silencioso: bool = Tru
     def _run():
         alice = SecureSession(alice_pub_pem)
         bob = SecureSession(bob_pub_pem)
-        alice_eph, alice_sig = alice.get_signed_public_key(alice_priv)
-        bob_eph, bob_sig = bob.get_signed_public_key(bob_priv)
-        alice.establish_session(bob_eph, signature=bob_sig, peer_identity_public_key_pem=bob_pub_pem)
-        bob.establish_session(alice_eph, signature=alice_sig, peer_identity_public_key_pem=alice_pub_pem)
+        init_fields = {
+            "type": "KEY_EXCHANGE_INIT",
+            "from": "alice",
+            "to": "bob",
+            "public_key": alice.get_public_key().decode("utf-8"),
+            "nonce": os.urandom(32).hex(),
+            "timestamp": int(time.time()),
+        }
+        init = {
+            **init_fields,
+            "signature": alice.identity_manager.sign_handshake_payload(
+                alice_priv,
+                relay_client._canonical_handshake_fields(init_fields),
+            ).hex(),
+        }
+        reply_fields = {
+            "type": "KEY_EXCHANGE_REPLY",
+            "from": "bob",
+            "to": "alice",
+            "public_key": bob.get_public_key().decode("utf-8"),
+            "nonce": os.urandom(32).hex(),
+            "initiator_nonce": init["nonce"],
+            "timestamp": int(time.time()),
+        }
+        reply = {
+            **reply_fields,
+            "signature": bob.identity_manager.sign_handshake_payload(
+                bob_priv,
+                relay_client._canonical_handshake_fields(reply_fields),
+            ).hex(),
+        }
+        transcript_hash = relay_client._handshake_transcript_hash(
+            init,
+            reply,
+            alice_pub_pem,
+            bob_pub_pem,
+        )
+        alice.establish_session(
+            bob.get_public_key(),
+            signature=bytes.fromhex(reply["signature"]),
+            peer_identity_public_key_pem=bob_pub_pem,
+            transcript_hash=transcript_hash,
+            signed_payload=relay_client._canonical_handshake_fields(reply_fields),
+            require_key_confirmation=True,
+        )
+        bob.establish_session(
+            alice.get_public_key(),
+            signature=bytes.fromhex(init["signature"]),
+            peer_identity_public_key_pem=alice_pub_pem,
+            transcript_hash=transcript_hash,
+            signed_payload=relay_client._canonical_handshake_fields(init_fields),
+            require_key_confirmation=True,
+        )
+        initiator_confirmation = alice.key_confirmation("initiator", "alice", "bob")
+        assert bob.verify_key_confirmation(
+            "initiator",
+            "alice",
+            "bob",
+            initiator_confirmation,
+        )
+        bob.mark_key_confirmed()
+        responder_confirmation = bob.key_confirmation("responder", "bob", "alice")
+        assert alice.verify_key_confirmation(
+            "responder",
+            "bob",
+            "alice",
+            responder_confirmation,
+        )
+        alice.mark_key_confirmed()
         return alice, bob
 
     if silencioso:
@@ -420,7 +486,10 @@ def test_demo_2_pilar_confidencialidade(tmp_path, monkeypatch):
 
     _detalhe("Chave privada ECDH efêmera", "DESCARTADA (None) logo após o handshake")
     _detalhe("Tabelas no SQLite local", ", ".join(tabelas) + " (SEM 'established_sessions'!)")
-    _detalhe("Memória após close()", "session_key=None, enc_key=b'', mac_key=b'' (zeradas)")
+    _detalhe(
+        "Memória após close()",
+        "referências descartadas (session_key=None, enc_key=b'', mac_key=b''); não é apagamento garantido da memória.",
+    )
 
     _ataque("Atacante tenta decifrar um pacote capturado da sessão anterior usando a NOVA sessão...")
     _, bob_novo, _, _ = _estabelecer_par_assinado(alice_id=alice_id, bob_id=bob_id, silencioso=True)
@@ -584,9 +653,16 @@ def test_demo_3_pilar_integridade(monkeypatch):
         "sid": SecureSession._sender_id(alice.get_public_key()),
         "text": "mensagem do futuro",
     }
+    epoch = alice.key_rotations.rotate_keys(direction=alice._send_direction)
+    epoch_header = ROTATION_PACKET_MAGIC + epoch.to_bytes(ROTATION_EPOCH_LENGTH, "big")
+    protocol = alice.key_rotations.get_protocol(epoch, direction=alice._send_direction)
+    pacote_futuro = epoch_header + protocol.encrypt_message(
+        json.dumps(env_futuro, separators=(",", ":")),
+        aad=epoch_header,
+    )
     with pytest.raises(ReplayError):
         with _silenciar_auditor():
-            bob.decrypt(alice.serpent.encrypt_message(json.dumps(env_futuro)))
+            bob.decrypt(pacote_futuro)
     _bloqueado("ReplayError: timestamp no futuro além da tolerância (300 s) foi rejeitado!")
 
     # -------------------------------------------------------------------------
@@ -716,7 +792,11 @@ def test_demo_4_pilar_autenticidade(tmp_path, monkeypatch):
     )
 
     with _silenciar_auditor():
-        bob_db = LocalStorage("bob_tofu", db_dir=tmp_path)
+        bob_db = LocalStorage(
+            "bob_tofu",
+            db_dir=tmp_path,
+            local_storage_key=b"t" * 32,
+        )
         assert bob_db.verify_or_pin_contact_identity("alice", alice_pub_pem.decode("utf-8")) is True
 
     _detalhe("Identidade fixada de Alice", SecurityAuditor.fingerprint(alice_pub_pem))
@@ -759,13 +839,14 @@ def test_demo_4_pilar_autenticidade(tmp_path, monkeypatch):
         "Na instância local de Alice, testamos cada rota sensível em 3 cenários:\n"
         "(1) requisição anônima (sem header Authorization) → 401;\n"
         "(2) requisição com token JWT pertencente a outro usuário ('bob') → 403;\n"
-        "(3) requisição com o Bearer token ativo de 'alice' → 200.",
+        "(3) requisição com o token local aleatório ativo de 'alice' → 200.",
     )
 
     alice_token = _make_jwt("alice")
     bob_token = _make_jwt("bob")
     monkeypatch.setattr(state, "username", "alice")
     monkeypatch.setattr(state, "relay_jwt_token", alice_token)
+    monkeypatch.setattr(state, "local_api_token", "local-api-token-alice")
 
     client = TestClient(app)
     for rota in ["/friends", "/chat/history/bob", "/chat/audit-log"]:
@@ -775,7 +856,10 @@ def test_demo_4_pilar_autenticidade(tmp_path, monkeypatch):
         assert st_bob == 403
         _detalhe(f"GET {rota}", f"Anônimo → HTTP {st_anon} | Token de 'bob' → HTTP {st_bob}")
 
-    st_alice = client.get("/chat/audit-log", headers={"Authorization": f"Bearer {alice_token}"}).status_code
+    st_alice = client.get(
+        "/chat/audit-log",
+        headers={"Authorization": "Bearer local-api-token-alice"},
+    ).status_code
     assert st_alice == 200
     _detalhe("GET /chat/audit-log", f"Token de 'alice' → HTTP {st_alice} (autorizado)")
     _ok("Controle de acesso real validado: 401 sem token, 403 para outro usuário e 200 para o dono.")

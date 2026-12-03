@@ -10,6 +10,7 @@ import {
   Typography,
 } from "@mui/material";
 import LockOutlinedIcon from "@mui/icons-material/LockOutlined";
+import KeyRoundedIcon from "@mui/icons-material/KeyRounded";
 import SendRoundedIcon from "@mui/icons-material/SendRounded";
 import VerifiedUserRoundedIcon from "@mui/icons-material/VerifiedUserRounded";
 
@@ -18,6 +19,7 @@ export default function ChatWindow({
   messages,
   onSend,
   onSafetyNumber,
+  onRetrustIdentity,
 }) {
   const [text, setText] = useState("");
   if (!contact)
@@ -61,6 +63,14 @@ export default function ChatWindow({
             aria-label="Ver Safety Number"
           >
             <VerifiedUserRoundedIcon />
+          </IconButton>
+        </Tooltip>
+        <Tooltip title="Reconfiar após comparar a nova chave por canal independente">
+          <IconButton
+            onClick={onRetrustIdentity}
+            aria-label="Reconfiar na identidade"
+          >
+            <KeyRoundedIcon />
           </IconButton>
         </Tooltip>
       </Stack>

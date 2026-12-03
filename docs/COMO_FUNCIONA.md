@@ -50,7 +50,7 @@ flowchart LR
     A2 <-->|"WebSocket + HTTP<br/>só chaves públicas e pacotes cifrados"| RL
 ```
 
-**Regra de ouro:** as chaves de sessão e o texto em claro só ficam acessíveis na API Local de cada usuário; o histórico local é persistido em texto claro. O relé só enxerga chaves públicas, assinaturas, hashes, metadados e pacotes cifrados.
+**Regra de ouro:** as chaves de sessão e o texto em claro só ficam acessíveis na API Local de cada usuário; o histórico local é cifrado e autenticado com uma chave derivada da `local_storage_key`. O relé só enxerga chaves públicas, assinaturas, hashes, metadados e pacotes cifrados.
 
 ### Todas as chaves do sistema
 
@@ -301,45 +301,52 @@ sequenceDiagram
     participant A as API Alice
     participant R as Relé
     participant B as API Bob
-    A->>A: gera par ECDH efêmero (a, A = a·G)
-    A->>A: assina A com a identidade ECDSA da Alice
-    A->>R: KEY_EXCHANGE_INIT {A, assinatura}
-    R->>B: repassa (só viu chave pública e assinatura)
+    A->>A: gera par ECDH efêmero, nonce aleatório e timestamp
+    A->>A: assina tipo‖from‖to‖A‖nonce‖timestamp com a identidade ECDSA
+    A->>R: KEY_EXCHANGE_INIT {A, nonce, timestamp, assinatura}
+    R->>B: repassa (só viu dados públicos assinados)
     B->>R: GET /users/alice/identity-key
     R-->>B: identidade pública da Alice
-    B->>B: TOFU: fixa (ou confere) a identidade da Alice
-    B->>B: verifica assinatura de A com a identidade da Alice
+    B->>B: TOFU autenticado: fixa/confere a identidade da Alice
+    B->>B: valida assinatura, participantes, frescor e nonce anti-replay
     B->>B: gera par ECDH efêmero (b, B = b·G)
-    B->>B: S = b·A  →  HKDF  →  chave de sessão
+    B->>B: assina B‖nonce_B‖eco(nonce_A)‖timestamp
+    B->>B: S = b·A → HKDF(transcript INIT+REPLY+identidades) → chave
     B->>B: KeyRotations (época + direção)  →  enc_key e mac_key
-    B->>B: assina B com a identidade ECDSA do Bob
-    B->>R: KEY_EXCHANGE_REPLY {B, assinatura}
+    B->>R: KEY_EXCHANGE_REPLY {B, nonce_B, eco(nonce_A), timestamp, assinatura}
     R->>A: repassa
     A->>R: GET /users/bob/identity-key
     R-->>A: identidade pública do Bob
-    A->>A: TOFU + verifica assinatura de B
-    A->>A: S = a·B  →  HKDF  →  mesma chave de sessão
+    A->>A: TOFU autenticado + valida assinatura, frescor e eco(nonce_A)
+    A->>A: deriva a mesma chave pelo transcript completo
     A->>A: KeyRotations (época + direção)  →  enc_key e mac_key
+    A->>R: KEY_EXCHANGE_CONFIRM {HMAC do transcript, papel initiator}
+    R->>B: repassa confirmação
+    B->>B: valida HMAC e responde KEY_EXCHANGE_CONFIRM (papel responder)
+    R->>A: repassa confirmação
+    A->>A: valida HMAC; sessão só fica pronta após confirmação
     Note over A,B: A chave privada ECDH é descartada; a chave de sessão fica apenas em memória
 ```
 
 **O que cada passo garante:**
 - **Chaves efêmeras:** a sessão não depende da chave de identidade permanente.
-- **Assinatura ECDSA:** prova que a chave efêmera é do dono da identidade. Um intermediário não consegue trocá-la.
+- **Assinatura ECDSA:** vincula tipo, remetente, destinatário, chave efêmera, nonce e timestamp; o reply também ecoa o nonce do INIT.
+- **Frescor e anti-replay:** handshakes com mais de cinco minutos ou nonce INIT já aceito são recusados; o nonce aceito fica autenticado no SQLite local.
+- **Transcript e confirmação:** INIT, reply, assinaturas e identidades entram no HKDF; HMACs em dois sentidos confirmam que ambos derivaram a mesma chave antes de habilitar a sessão.
 - **TOFU (*Trust On First Use*):** na primeira vez que vê a identidade de um contato, a API Local a **fixa** no SQLite. Nas próximas vezes, se a identidade for diferente, **bloqueia** com alerta de MitM.
 - **Resultado:** os dois lados têm a **mesma chave de sessão**, calculada localmente. Ela nunca passou pela rede.
 
 **Como provar no vídeo:** compare os **fingerprints** nos terminais: o da chave efêmera aparece igual no cliente e no relé; o da chave de sessão aparece igual nos dois clientes (e **não aparece** no relé).
 
 ### Etapa D – Safety Number
-O TOFU confia no relé no **primeiro** contato (é o relé que entrega a identidade). Para fechar essa brecha, os usuários comparam um código **fora de banda** (telefone, pessoalmente).
+O TOFU confia no relé no **primeiro** contato (é o relé que entrega a identidade). Para fechar essa brecha, os usuários comparam um código **fora de banda** (telefone, pessoalmente). O envio fica bloqueado até essa comparação ser confirmada localmente.
 
 **Como é calculado** (`SecureSession.get_safety_number`):
 1. Pega as duas chaves públicas permanentes de identidade (a minha e a do par) e as **ordena** (para os dois lados chegarem ao mesmo resultado).
 2. Calcula `SHA-256(identidade_menor ‖ identidade_maior)`.
 3. Usa os primeiros 12 bytes: 6 pedaços de 2 bytes; cada pedaço, `mod 100000`, vira um bloco de **5 dígitos**.
 
-Resultado: `54876 13361 45884 59668 58004 19796`. O número permanece igual entre sessões enquanto as identidades não mudarem. Uma identidade diferente altera o código; o TOFU bloqueia a troca da chave fixada e não a aceita automaticamente.
+Resultado: `54876 13361 45884 59668 58004 19796`. O número permanece igual entre sessões enquanto as identidades não mudarem. Uma identidade diferente altera o código; o TOFU bloqueia a troca automaticamente. Para re-confiar, a interface exige que o usuário compare o fingerprint da nova chave por um canal independente e confirme-o explicitamente; depois do novo handshake, o Safety Number também precisa ser confirmado novamente.
 
 ### Etapa E – Envio de uma mensagem
 
@@ -379,7 +386,7 @@ flowchart TD
 A ordem importa: **primeiro** a autenticidade (HMAC), **depois** a decifragem, **depois** as regras anti-replay.
 
 ### Etapa G – Mensagem offline (Store-and-Forward)
-Se o destinatário está desconectado, o relé guarda o envelope JSON numa fila limitada (`offline_messages`): **TTL de 24 horas** e **máximo de 50 mensagens por destinatário** (novas mensagens são recusadas com erro `OFFLINE_QUEUE_FULL` se a fila estiver cheia). O payload de `CHAT_MESSAGE` já está cifrado ponta a ponta; o relé não cifra a fila separadamente, e remetente, destinatário, tipo e horário continuam visíveis. Ao reconectar, o relé entrega cada item em `OFFLINE_DELIVERY` e só o remove após receber `OFFLINE_ACK` do destinatário. Mensagens de uma sessão encerrada não podem ser decifradas depois de um novo handshake.
+Se o destinatário está desconectado, o relé guarda o envelope JSON numa fila limitada (`offline_messages`): **TTL de 24 horas** e **máximo de 50 mensagens por destinatário** (novas mensagens são recusadas com erro `OFFLINE_QUEUE_FULL` se a fila estiver cheia). O payload de `CHAT_MESSAGE` já está cifrado ponta a ponta; o relé não cifra a fila separadamente, e remetente, destinatário, tipo e horário continuam visíveis. Ao reconectar, o relé entrega cada item em `OFFLINE_DELIVERY` e só o remove após receber `OFFLINE_ACK` do destinatário. O cliente persiste até 100 ciphertexts recebidos antes da conclusão do handshake; entregas inválidas ou não decifráveis são registradas numa quarentena limitada e confirmadas ao relé para evitar reentrega infinita. Mensagens de uma sessão encerrada não podem ser decifradas depois de um novo handshake.
 
 ### Etapa H – Encerrar e reiniciar a sessão
 1. A chave privada efêmera ECDH é descartada imediatamente após derivar a chave de sessão.
@@ -437,8 +444,8 @@ O envelope JSON que o relé encaminha:
 | **Relé curioso** | Lê os pacotes que passam | Cifra Serpent com chave que o relé não tem | Raio-X do relé: `Texto limpo: [ILEGÍVEL]` |
 | **Vazamento do banco do relé** | Rouba `relay.db` | Só há hashes Argon2id e chaves públicas | Log de registro do relé |
 | **Adulteração** | Altera 1 bit do pacote (cabeçalho, IV ou cifra) | HMAC-SHA256 (Encrypt-then-MAC sobre `AAD+IV+cifra`) | `tests/test_cyphertext.py`, `tests/test_security_controls.py` |
-| **MitM no handshake** | Troca as chaves efêmeras | Assinatura ECDSA obrigatória + TOFU + Safety Number | `tests/test_session.py`, `tests/test_identity_and_split_key.py` |
-| **Troca de identidade** | Serve outra chave de identidade depois | TOFU bloqueia: o fingerprint não confere | Log `[TOFU] ALERTA MITM` |
+| **Replay/MitM no handshake** | Reenvia INIT antigo ou troca chaves/participantes | Assinaturas vinculadas ao contexto, nonce/timestamp, replay persistente, transcript no HKDF e confirmação HMAC | `tests/test_api_communication.py`, `tests/test_security_controls.py` |
+| **Troca de identidade** | Serve outra chave de identidade depois | TOFU bloqueia automaticamente; re-confiança exige confirmação manual do fingerprint fora de banda | Log `[TOFU] ALERTA MITM` |
 | **Replay** | Reenvia um pacote capturado | `seq` + janela deslizante de 64 + `ts` dentro do payload autenticado | `tests/test_replay_protection.py`, `tests/test_relay_protection.py` |
 | **Reflexão** | Devolve o pacote ao remetente | Chaves independentes por direção + campo `sid` | `tests/test_replay_protection.py`, `tests/test_security_controls.py` |
 | **Roubo do arquivo SQLite local** | Copia `alice_history.db` | Chave privada ECDSA cifrada pela `local_storage_key` (Argon2id); chave de sessão não é salva em disco | Abrir o SQLite no vídeo (`local_identity`, ausência de `established_sessions`) |
@@ -474,10 +481,12 @@ O envelope JSON que o relé encaminha:
 - **Não-repúdio fora do escopo (decisão explícita — Opção B):** o `HMAC-SHA256` usa chave compartilhada entre os dois participantes, autenticando o canal entre eles, mas não servindo como prova de autoria para terceiros (pois ambos conhecem a chave).
 - **Protocolo customizado sem auditoria independente:** `Serpent-CBC + HMAC-SHA256` foi escolha acadêmica da equipe; em produção seria preferível um AEAD padrão (ex.: AES-GCM ou ChaCha20-Poly1305) e protocolo auditado.
 - **Anti-replay por sessão:** usa janela deslizante de 64 sequências em memória; os contadores não persistem entre sessões. Um novo handshake cria novas chaves e mensagens antigas pendentes não podem ser decifradas.
-- **Histórico local em texto claro:** as mensagens recebidas e enviadas ficam legíveis na tabela `messages` do SQLite local (apenas a chave privada ECDSA fica cifrada). Melhoria (P2): cifrar o histórico com a `local_storage_key`.
+- **Integridade local incompleta:** o histórico de mensagens usa AES-GCM com chave derivada da `local_storage_key`, mas as chaves públicas fixadas em `trusted_identities` ainda não têm autenticação própria. Restrinja também as permissões do arquivo SQLite ao usuário local.
 - **TLS/WSS em produção via proxy reverso:** o relé aceita tráfego de produção somente quando o proxy confiável encaminha HTTPS/WSS; URLs HTTPS/WSS são obrigatórias no cliente e a documentação pública fica desativada fora do modo de desenvolvimento. O `CORS` permanece restrito às origens autorizadas.
-- **Metadados visíveis ao relé:** quem fala com quem, grafo de amizades, horários e tamanho dos pacotes. Além disso, a rota `/audit-log` do relé exige JWT, mas ainda retorna o histórico global para qualquer usuário autenticado.
-- **Sem revogação de JWT nem recuperação de conta em outro dispositivo:** os tokens expiram em 24h, mas ainda não há lista de revogação (`jti`), e o `kdf_salt` fica salvo apenas no SQLite local do dispositivo.
+- **Metadados visíveis ao relé:** quem fala com quem, grafo de amizades, horários e tamanho dos pacotes. A rota `/audit-log` do relé só fica disponível em desenvolvimento; fora desse modo retorna `404`.
+- **Tokens separados por fronteira:** a interface recebe um token aleatório da API local; o JWT do relé permanece apenas no backend local, que o usa nas chamadas ao relé e no WebSocket. O token local ainda é mantido em `sessionStorage`, então XSS pode chamar a API local enquanto a sessão estiver ativa.
+- **Proteção de memória limitada pelo runtime:** `close()` descarta referências às chaves e substitui alguns campos por `b""`, mas Python/CPython não garante que os bytes anteriores sejam apagados da memória.
+- **Implementação Serpent sem garantia de tempo constante:** `hmac.HMAC.verify()` valida o MAC pela biblioteca `cryptography`; não foi verificada uma garantia equivalente para a implementação Serpent de `pyserpent`.
 - **TOFU + Safety Number:** a segurança no primeiro contato depende de os usuários conferirem o Safety Number fora de banda.
 - **Sem conversa entre não-amigos:** decisão de escopo da POC (*Friends-Only Routing*).
 

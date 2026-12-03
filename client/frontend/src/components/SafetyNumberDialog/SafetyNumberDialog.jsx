@@ -8,47 +8,26 @@ import {
   Stack,
   Typography,
 } from "@mui/material";
-import { useState } from "react";
 import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
 import SecurityRoundedIcon from "@mui/icons-material/SecurityRounded";
 
-const verificationKey = (owner, contact) =>
-  `shed.verified-safety-number.${owner.trim().toLowerCase()}.${contact.trim().toLowerCase()}`;
-
 export default function SafetyNumberDialog({
   open,
-  owner,
   contact,
   safetyNumber,
+  verified,
+  previouslyVerified,
+  onConfirm,
   onClose,
 }) {
   const normalizedNumber = safetyNumber?.trim() ?? "";
   const blocks = normalizedNumber.split(/\s+/).filter(Boolean);
   const hasValidFormat = /^\d{5}(?:\s+\d{5}){5}$/.test(normalizedNumber);
-  const key = verificationKey(owner, contact);
-  const [savedVerification, setSavedVerification] = useState({
-    key: "",
-    value: "",
-  });
-  const previouslyVerified =
-    savedVerification.key === key
-      ? savedVerification.value
-      : localStorage.getItem(key);
   const hasSafetyNumber = Boolean(normalizedNumber && hasValidFormat);
   const hasInvalidSafetyNumber = Boolean(normalizedNumber && !hasValidFormat);
   const hasChanged =
-    hasSafetyNumber &&
-    Boolean(previouslyVerified) &&
-    previouslyVerified !== safetyNumber;
-  const isVerified =
-    hasSafetyNumber &&
-    Boolean(previouslyVerified) &&
-    previouslyVerified === safetyNumber;
-
-  const confirmManualComparison = () => {
-    localStorage.setItem(key, normalizedNumber);
-    setSavedVerification({ key, value: normalizedNumber });
-  };
+    hasSafetyNumber && previouslyVerified && !verified;
+  const isVerified = hasSafetyNumber && verified;
 
   return (
     <Dialog open={open} onClose={onClose} maxWidth="xs" fullWidth>
@@ -74,7 +53,8 @@ export default function SafetyNumberDialog({
             <Alert severity="error">
               O Safety Number de <strong>{contact}</strong> mudou desde a
               última verificação. Não compartilhe informações até comparar o
-              novo número com essa pessoa por um canal independente.
+              novo número com essa pessoa por um canal independente. Só confirme
+              novamente se essa comparação independente tiver sucesso.
             </Alert>
           ) : isVerified ? (
             <Alert severity="success">
@@ -105,13 +85,14 @@ export default function SafetyNumberDialog({
             color="text.secondary"
             textAlign="center"
           >
-            A confirmação fica salva somente neste dispositivo. Se o número
-            mudar, compare-o novamente antes de confiar na identidade.
+            A confirmação fica protegida no banco local deste dispositivo.
+            Se o número mudar, compare-o novamente antes de voltar a confiar
+            na identidade.
           </Typography>
           {hasSafetyNumber && !isVerified && (
             <Button
               variant="contained"
-              onClick={confirmManualComparison}
+            onClick={() => onConfirm(normalizedNumber)}
             >
               {hasChanged
                 ? "Confirmar nova comparação"

@@ -1,5 +1,6 @@
 # client/backend/src/backend/session.py
 import hashlib
+import hmac
 import json
 import time
 from .crypto import ECDHManager, IdentityKeyManager
@@ -48,11 +49,16 @@ class SecureSession:
         self.recv_window = ReplayWindow(REPLAY_WINDOW_SIZE)
         self._send_direction = ""
         self._recv_direction = ""
+        self.key_confirmed = False
+        self.transcript_hash: bytes | None = None
+        self.handshake_role: str | None = None
+        self.handshake_init_envelope: dict | None = None
+        self.handshake_reply_envelope: dict | None = None
 
     @property
     def is_established(self) -> bool:
         """Propriedade auxiliar para verificar se a sessão já está pronta para cifrar."""
-        return self.serpent is not None
+        return self.serpent is not None and self.key_confirmed
 
     def get_public_key(self) -> bytes:
         return self._public_key_pem
@@ -71,6 +77,10 @@ class SecureSession:
         peer_public_key_pem: bytes,
         signature: bytes | None = None,
         peer_identity_public_key_pem: bytes | None = None,
+        *,
+        transcript_hash: bytes | None = None,
+        signed_payload: bytes | None = None,
+        require_key_confirmation: bool = False,
     ):
         # 1. Exige chave de identidade do par e assinatura ECDSA válida em todo handshake
         if not peer_identity_public_key_pem:
@@ -79,11 +89,22 @@ class SecureSession:
             )
         if not signature:
             raise ValueError("Assinatura ECDSA ausente no handshake autenticado.")
-        self.identity_manager.verify_ephemeral_key(
-            peer_identity_public_key_pem=peer_identity_public_key_pem,
-            ephemeral_public_key_pem=peer_public_key_pem,
-            signature=signature,
-        )
+        if require_key_confirmation and (
+            not transcript_hash or not signed_payload or len(transcript_hash) != 32
+        ):
+            raise ValueError("O handshake autenticado exige transcript completo.")
+        if signed_payload is None:
+            self.identity_manager.verify_ephemeral_key(
+                peer_identity_public_key_pem=peer_identity_public_key_pem,
+                ephemeral_public_key_pem=peer_public_key_pem,
+                signature=signature,
+            )
+        else:
+            self.identity_manager.verify_handshake_payload(
+                peer_identity_public_key_pem,
+                signed_payload,
+                signature,
+            )
         self.peer_identity_public_key_pem = peer_identity_public_key_pem
 
         # 2. Guarda a chave pública recebida do par e deriva a chave simétrica
@@ -91,7 +112,13 @@ class SecureSession:
         if self.ecdh is None or self.private_key is None:
             raise RuntimeError("As chaves efêmeras ECDH desta sessão já foram descartadas.")
         peer_public_key = self.ecdh.load_public_key(peer_public_key_pem)
-        self.session_key = self.ecdh.derive_sym_key(self.private_key, peer_public_key)
+        self.session_key = self.ecdh.derive_sym_key(
+            self.private_key,
+            peer_public_key,
+            transcript_hash=transcript_hash,
+        )
+        self.transcript_hash = transcript_hash
+        self.key_confirmed = not require_key_confirmation
         self.private_key = None
         self.ecdh = None
         my_id = self._sender_id(self.get_public_key())
@@ -106,6 +133,43 @@ class SecureSession:
         self.send_seq = 0
         self.recv_seq = 0
 
+    def key_confirmation(self, role: str, sender: str, recipient: str) -> str:
+        if self.session_key is None or self.transcript_hash is None:
+            raise RuntimeError("Não há transcript de handshake para confirmar.")
+        if role not in {"initiator", "responder"}:
+            raise ValueError("Papel de confirmação de chave inválido.")
+        message = b"\0".join(
+            (
+                b"shed-key-confirm-v1",
+                role.encode("utf-8"),
+                sender.strip().lower().encode("utf-8"),
+                recipient.strip().lower().encode("utf-8"),
+                self.transcript_hash,
+            )
+        )
+        return hmac.new(self.session_key, message, hashlib.sha256).hexdigest()
+
+    def verify_key_confirmation(
+        self,
+        role: str,
+        sender: str,
+        recipient: str,
+        confirmation: str,
+    ) -> bool:
+        if not isinstance(confirmation, str):
+            return False
+        try:
+            supplied = bytes.fromhex(confirmation)
+        except ValueError:
+            return False
+        expected = bytes.fromhex(self.key_confirmation(role, sender, recipient))
+        return hmac.compare_digest(supplied, expected)
+
+    def mark_key_confirmed(self) -> None:
+        if self.serpent is None or self.transcript_hash is None:
+            raise RuntimeError("Não é possível confirmar uma sessão sem transcript.")
+        self.key_confirmed = True
+
     def close(self) -> None:
         """Descarta referências às chaves e aos protocolos criptográficos desta sessão."""
         self.private_key = None
@@ -117,10 +181,12 @@ class SecureSession:
         self.serpent = None
         self.key_rotations = None
         self.ecdh = None
+        self.key_confirmed = False
+        self.transcript_hash = None
 
     def get_safety_number(self) -> str:
-        if not self.is_established:
-            raise RuntimeError("A sessão precisa estar estabelecida para gerar o Safety Number.")
+        if self.serpent is None:
+            raise RuntimeError("A sessão precisa derivar a chave para gerar o Safety Number.")
         if self.my_identity_public_key_pem is None or self.peer_identity_public_key_pem is None:
             raise RuntimeError(
                 "O Safety Number exige as chaves públicas de identidade permanentes dos dois participantes."
@@ -170,20 +236,18 @@ class SecureSession:
     def decrypt(self, payload: bytes) -> str:
         if not self.is_established:
             raise RuntimeError("A sessão segura ainda não foi estabelecida.")
-        # A época vem antes da cifra e é autenticada como AAD pelo protocolo correspondente.
-        if payload.startswith(ROTATION_PACKET_MAGIC):
-            header_length = len(ROTATION_PACKET_MAGIC) + ROTATION_EPOCH_LENGTH
-            if len(payload) < header_length:
-                raise ValueError("Pacote de rotação corrompido ou muito pequeno.")
-            epoch_header = payload[:header_length]
-            epoch = int.from_bytes(payload[len(ROTATION_PACKET_MAGIC):header_length], "big")
-            protocol = self.key_rotations.get_protocol(
-                epoch, cache=False, direction=self._recv_direction
-            )
-            plaintext = protocol.decrypt_message(payload[header_length:], aad=epoch_header)
-        else:
-            # Compatibilidade com pacotes enviados antes da rotação de chaves.
-            plaintext = self.serpent.decrypt_message(payload)
+        if not payload.startswith(ROTATION_PACKET_MAGIC):
+            self._reject("Pacote legado sem separação direcional foi rejeitado.")
+            raise ReplayError("Pacote legado sem cabeçalho de rotação.")
+        header_length = len(ROTATION_PACKET_MAGIC) + ROTATION_EPOCH_LENGTH
+        if len(payload) < header_length:
+            raise ValueError("Pacote de rotação corrompido ou muito pequeno.")
+        epoch_header = payload[:header_length]
+        epoch = int.from_bytes(payload[len(ROTATION_PACKET_MAGIC):header_length], "big")
+        protocol = self.key_rotations.get_protocol(
+            epoch, cache=False, direction=self._recv_direction
+        )
+        plaintext = protocol.decrypt_message(payload[header_length:], aad=epoch_header)
         try:
             envelope = json.loads(plaintext)
             seq, ts, sid, text = envelope["seq"], envelope["ts"], envelope["sid"], envelope["text"]

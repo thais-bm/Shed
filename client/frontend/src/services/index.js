@@ -14,7 +14,12 @@ export {
 
 export { buscarHistorico } from "./historyService.js";
 
-export { buscarSafetyNumber } from "./securityService.js";
+export {
+  buscarFingerprintIdentidade,
+  buscarSafetyNumber,
+  confirmarSafetyNumber,
+  reconfiarIdentidade,
+} from "./securityService.js";
 
 export { entrar, cadastrar, sair } from "./authService.js";
 

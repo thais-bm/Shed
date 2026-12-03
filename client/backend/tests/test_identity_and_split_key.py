@@ -1,7 +1,143 @@
+import os
+import stat
+import sqlite3
+import subprocess
+import time
+
 import pytest
 from backend.crypto import IdentityKeyManager, PasswordKeyDeriver
 from backend.session import SecureSession
-from backend.storage import LocalStorage
+from backend.storage import LocalStorage, PendingCiphertextLimitError
+
+
+def test_local_sqlite_storage_permissions_are_restricted(tmp_path):
+    db = LocalStorage("alice", db_dir=tmp_path)
+
+    if os.name == "nt":
+        result = subprocess.run(
+            ["icacls", str(db.db_path)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        acl = result.stdout + result.stderr
+        assert "BUILTIN\\Users" not in acl
+        assert "NT AUTHORITY\\Authenticated Users" not in acl
+        assert "Everyone" not in acl
+    else:
+        assert stat.S_IMODE(os.stat(tmp_path).st_mode) == 0o700
+        assert stat.S_IMODE(os.stat(db.db_path).st_mode) == 0o600
+
+
+def test_chat_history_orders_messages_with_matching_timestamps_by_id(tmp_path):
+    db = LocalStorage("alice", db_dir=tmp_path, local_storage_key=b"a" * 32)
+    with sqlite3.connect(db.db_path) as conn:
+        conn.execute(
+            "CREATE INDEX test_messages_timestamp_id ON messages "
+            "(contact_username, timestamp ASC, id DESC)"
+        )
+        conn.executemany(
+            "INSERT INTO messages (contact_username, is_sender, content, timestamp) "
+            "VALUES (?, ?, ?, ?)",
+            [
+                ("bob", True, "first", "2026-12-02 12:00:00"),
+                ("bob", True, "second", "2026-12-02 12:00:00"),
+            ],
+        )
+    db.encrypt_legacy_history()
+
+    history = db.get_chat_history("bob")
+
+    assert [message["content"] for message in history] == ["first", "second"]
+
+
+def test_chat_history_is_encrypted_and_authenticated_at_rest(tmp_path):
+    local_storage_key = b"h" * 32
+    db = LocalStorage("alice", db_dir=tmp_path, local_storage_key=local_storage_key)
+    db.save_message("bob", True, "plain text must not appear in SQLite")
+
+    with sqlite3.connect(db.db_path) as conn:
+        stored = conn.execute("SELECT content FROM messages").fetchone()[0]
+    assert isinstance(stored, bytes)
+    assert b"plain text must not appear" not in stored
+    assert db.get_chat_history("bob")[0]["content"] == "plain text must not appear in SQLite"
+
+    tampered = bytearray(stored)
+    tampered[-1] ^= 0x01
+    with sqlite3.connect(db.db_path) as conn:
+        conn.execute("UPDATE messages SET content = ?", (bytes(tampered),))
+    with pytest.raises(ValueError, match="autenticação"):
+        db.get_chat_history("bob")
+
+
+def test_plaintext_history_is_migrated_when_vault_is_unlocked(tmp_path):
+    db = LocalStorage("alice", db_dir=tmp_path)
+    with sqlite3.connect(db.db_path) as conn:
+        conn.execute(
+            "INSERT INTO messages (contact_username, is_sender, content) VALUES (?, ?, ?)",
+            ("bob", True, "legacy message"),
+        )
+
+    unlocked_db = LocalStorage("alice", db_dir=tmp_path, local_storage_key=b"m" * 32)
+    unlocked_db.encrypt_legacy_history()
+
+    with sqlite3.connect(unlocked_db.db_path) as conn:
+        stored = conn.execute("SELECT content FROM messages").fetchone()[0]
+    assert isinstance(stored, bytes)
+    assert unlocked_db.get_chat_history("bob")[0]["content"] == "legacy message"
+
+
+def test_chat_history_requires_unlocked_storage_key(tmp_path):
+    db = LocalStorage("alice", db_dir=tmp_path, local_storage_key=b"r" * 32)
+    db.save_message("bob", True, "secret")
+
+    with pytest.raises(RuntimeError, match="cofre local"):
+        LocalStorage("alice", db_dir=tmp_path).get_chat_history("bob")
+
+
+def test_safety_number_verification_is_authenticated_with_local_storage_key(tmp_path):
+    local_storage_key = b"k" * 32
+    db = LocalStorage(
+        "alice",
+        db_dir=tmp_path,
+        local_storage_key=local_storage_key,
+    )
+    db.verify_or_pin_contact_identity("bob", "public identity key")
+    safety_number = "12345 23456 34567 45678 56789 67890"
+
+    db.record_safety_number_verification("bob", safety_number, local_storage_key)
+
+    assert db.get_safety_number_verification(
+        "bob",
+        safety_number,
+        local_storage_key,
+    ) == (True, True)
+    assert db.get_safety_number_verification(
+        "bob",
+        "12345 23456 34567 45678 56789 67891",
+        local_storage_key,
+    ) == (False, True)
+
+    with sqlite3.connect(db.db_path) as conn:
+        conn.execute(
+            "UPDATE trusted_identities SET verified_safety_number = ? "
+            "WHERE contact_username = ?",
+            ("99999 23456 34567 45678 56789 67890", "bob"),
+        )
+
+    with pytest.raises(ValueError, match="alterado"):
+        db.get_safety_number_verification("bob", safety_number, local_storage_key)
+
+
+def test_pending_ciphertext_queue_has_a_fixed_limit(tmp_path):
+    db = LocalStorage("alice", db_dir=tmp_path)
+    for _ in range(100):
+        db.save_pending_ciphertext("bob", "00")
+
+    with pytest.raises(PendingCiphertextLimitError):
+        db.save_pending_ciphertext("bob", "01")
+
+    assert len(db.get_pending_ciphertexts("bob")) == 100
 
 
 def test_split_key_derivation_and_encrypted_identity_vault(tmp_path):
@@ -131,7 +267,11 @@ def test_tofu_pinning_detects_rogue_relay_identity_swap(tmp_path):
     alice_real_pem = id_mgr.export_public_key(alice_real_pub).decode("utf-8")
     hacker_fake_pem = id_mgr.export_public_key(hacker_fake_pub).decode("utf-8")
 
-    bob_db = LocalStorage("bob", db_dir=tmp_path)
+    bob_db = LocalStorage(
+        "bob",
+        db_dir=tmp_path,
+        local_storage_key=b"b" * 32,
+    )
 
     # 1º contato: fixa a chave de Alice (TOFU)
     assert bob_db.verify_or_pin_contact_identity("alice", alice_real_pem) is True
@@ -143,3 +283,69 @@ def test_tofu_pinning_detects_rogue_relay_identity_swap(tmp_path):
     with pytest.raises(ValueError, match="ALERTA MITM \\(TOFU\\)"):
         bob_db.verify_or_pin_contact_identity("alice", hacker_fake_pem)
     assert bob_db.get_pinned_contact_identity("alice").strip() == alice_real_pem.strip()
+
+
+def test_tofu_pin_tampering_is_detected(tmp_path):
+    local_storage_key = b"p" * 32
+    db = LocalStorage(
+        "alice",
+        db_dir=tmp_path,
+        local_storage_key=local_storage_key,
+    )
+    db.verify_or_pin_contact_identity("bob", "pinned identity")
+
+    with sqlite3.connect(db.db_path) as conn:
+        conn.execute(
+            "UPDATE trusted_identities SET public_identity_key_pem = ? "
+            "WHERE contact_username = ?",
+            ("attacker identity", "bob"),
+        )
+
+    with pytest.raises(ValueError, match="TOFU.*autenticação válida"):
+        db.get_pinned_contact_identity("bob")
+
+
+def test_legacy_tofu_pin_requires_explicit_retrust(tmp_path):
+    local_storage_key = b"l" * 32
+    db = LocalStorage(
+        "alice",
+        db_dir=tmp_path,
+        local_storage_key=local_storage_key,
+    )
+    with sqlite3.connect(db.db_path) as conn:
+        conn.execute(
+            "INSERT INTO trusted_identities "
+            "(contact_username, public_identity_key_pem) VALUES (?, ?)",
+            ("bob", "legacy identity"),
+        )
+
+    with pytest.raises(ValueError, match="re-confiança"):
+        db.verify_or_pin_contact_identity("bob", "legacy identity")
+
+
+def test_handshake_nonce_replay_guard_persists_and_authenticates_entries(tmp_path):
+    local_storage_key = b"n" * 32
+    nonce = os.urandom(32)
+    db = LocalStorage(
+        "alice",
+        db_dir=tmp_path,
+        local_storage_key=local_storage_key,
+    )
+    timestamp = int(time.time())
+    assert db.record_incoming_handshake_nonce("bob", nonce, timestamp) is True
+
+    reopened = LocalStorage(
+        "alice",
+        db_dir=tmp_path,
+        local_storage_key=local_storage_key,
+    )
+    assert reopened.record_incoming_handshake_nonce("bob", nonce, timestamp) is False
+
+    with sqlite3.connect(reopened.db_path) as conn:
+        conn.execute(
+            "UPDATE accepted_handshake_inits SET record_mac = ? "
+            "WHERE contact_username = ?",
+            (b"tampered", "bob"),
+        )
+    with pytest.raises(ValueError, match="anti-replay.*alterado"):
+        reopened.record_incoming_handshake_nonce("bob", nonce, timestamp)
