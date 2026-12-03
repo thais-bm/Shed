@@ -364,9 +364,31 @@ class RelayDatabase:
             cursor.execute("BEGIN IMMEDIATE")
             self._delete_expired_offline_messages(cursor, recipient)
 
-            # Se for pacote de handshake, substitui eventual handshake anterior pendente do mesmo remetente
-            # para evitar que o destinatário receba múltiplos KEY_EXCHANGE_INIT ao ficar online
-            if envelope_type in ("KEY_EXCHANGE_INIT", "KEY_EXCHANGE_REPLY"):
+            replace_handshake = envelope_type in ("KEY_EXCHANGE_INIT", "KEY_EXCHANGE_REPLY")
+            replaced_count = 0
+            if replace_handshake:
+                cursor.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM offline_messages
+                    WHERE recipient_username = ?
+                      AND sender_username = ?
+                      AND json_extract(envelope_json, '$.type') = ?
+                    """,
+                    (recipient, sender, envelope_type),
+                )
+                replaced_count = cursor.fetchone()[0]
+
+            cursor.execute(
+                "SELECT COUNT(*) FROM offline_messages WHERE recipient_username = ?",
+                (recipient,),
+            )
+            queued_count = cursor.fetchone()[0]
+            if queued_count - replaced_count >= MAX_OFFLINE_MESSAGES_PER_USER:
+                return False
+
+            # Replace a queued handshake only after confirming the replacement fits.
+            if replace_handshake:
                 cursor.execute(
                     """
                     DELETE FROM offline_messages
@@ -376,13 +398,6 @@ class RelayDatabase:
                     """,
                     (recipient, sender, envelope_type),
                 )
-
-            cursor.execute(
-                "SELECT COUNT(*) FROM offline_messages WHERE recipient_username = ?",
-                (recipient,),
-            )
-            if cursor.fetchone()[0] >= MAX_OFFLINE_MESSAGES_PER_USER:
-                return False
 
             cursor.execute(
                 """

@@ -97,6 +97,9 @@ app.add_middleware(ProductionTransportMiddleware)
 UsernamePath = Annotated[str, Path(min_length=3, max_length=32, pattern=USERNAME_PATTERN)]
 
 connections: dict[str, WebSocket] = {}
+CLIENT_ENVELOPE_TYPES = frozenset(
+    {"KEY_EXCHANGE_INIT", "KEY_EXCHANGE_REPLY", "CHAT_MESSAGE"}
+)
 
 
 def get_db() -> RelayDatabase:
@@ -504,6 +507,9 @@ async def relay(
                 or not envelope_type_value.replace("_", "").isalnum()
             ):
                 await websocket.close(code=1008, reason="Tipo de envelope inválido")
+                return
+            if envelope_type_value not in CLIENT_ENVELOPE_TYPES:
+                await websocket.close(code=1008, reason="Tipo de envelope não permitido")
                 return
 
             # Roteamento Friends-Only: usuários autenticados só podem enviar envelopes para amigos aceitos

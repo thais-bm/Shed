@@ -305,15 +305,24 @@ async def _handle_offline_delivery(ws, delivery: dict) -> None:
     ):
         raise ValueError("Entrega offline inválida.")
 
+    if str(delivery.get("from", "")).strip().lower() != "relay":
+        raise ValueError("Entrega offline recebida de uma origem inválida.")
+    if (
+        not state.username
+        or not isinstance(envelope.get("to"), str)
+        or envelope["to"].strip().lower() != state.username
+    ):
+        raise ValueError("Entrega offline endereçada a outro usuário.")
+
+    tipo = envelope.get("type")
+    if tipo not in {"KEY_EXCHANGE_INIT", "KEY_EXCHANGE_REPLY", "CHAT_MESSAGE"}:
+        raise ValueError(f"Tipo de envelope offline inválido: {tipo}")
+
     remetente = str(envelope.get("from", "")).strip().lower()
-    handler = _ENVELOPE_HANDLERS.get(envelope.get("type"))
+    handler = _ENVELOPE_HANDLERS.get(tipo)
     if handler is None:
-        SecurityAuditor.log_step(
-            "API",
-            f"Envelope offline de tipo desconhecido ignorado: {envelope.get('type')}",
-        )
-    else:
-        await handler(ws, remetente, envelope)
+        raise ValueError(f"Tipo de envelope offline sem handler: {tipo}")
+    await handler(ws, remetente, envelope)
 
     await ws.send(
         json.dumps(
@@ -362,6 +371,12 @@ async def listen_to_relay() -> None:
                         continue
 
                     remetente = str(envelope.get("from", "")).strip().lower()
+                    if tipo in {"ERROR", "OFFLINE_QUEUED"} and remetente != "relay":
+                        SecurityAuditor.log_step(
+                            "API",
+                            f"Mensagem de controle '{tipo}' rejeitada: origem inválida.",
+                        )
+                        continue
 
                     handler = _ENVELOPE_HANDLERS.get(tipo)
                     if handler is None:

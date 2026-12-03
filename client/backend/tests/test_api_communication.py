@@ -271,6 +271,7 @@ def test_offline_delivery_sends_ack_after_handler(monkeypatch):
             websocket,
             {
                 "type": "OFFLINE_DELIVERY",
+                "from": "relay",
                 "id": 42,
                 "envelope": {
                     "type": "CHAT_MESSAGE",
@@ -296,6 +297,47 @@ def test_offline_delivery_sends_ack_after_handler(monkeypatch):
     assert websocket.sent_messages == [
         {"type": "OFFLINE_ACK", "from": "bob", "id": 42}
     ]
+
+
+def test_offline_delivery_rejects_non_relay_source_and_wrong_recipient(monkeypatch):
+    class AckWebSocket:
+        def __init__(self) -> None:
+            self.sent_messages: list[dict] = []
+
+        async def send(self, raw_json: str) -> None:
+            self.sent_messages.append(json.loads(raw_json))
+
+    monkeypatch.setattr(state, "username", "bob")
+    websocket = AckWebSocket()
+    valid_envelope = {
+        "type": "CHAT_MESSAGE",
+        "from": "alice",
+        "to": "bob",
+        "payload": "ciphertext",
+    }
+
+    for delivery in (
+        {
+            "type": "OFFLINE_DELIVERY",
+            "from": "alice",
+            "id": 42,
+            "envelope": valid_envelope,
+        },
+        {
+            "type": "OFFLINE_DELIVERY",
+            "from": "relay",
+            "id": 42,
+            "envelope": {**valid_envelope, "to": "carol"},
+        },
+    ):
+        try:
+            asyncio.run(relay_client._handle_offline_delivery(websocket, delivery))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Invalid offline delivery should be rejected.")
+
+    assert websocket.sent_messages == []
 
 
 def test_local_api_rejects_oversized_http_and_invalid_username(tmp_path, monkeypatch):

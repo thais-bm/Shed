@@ -250,7 +250,27 @@ def test_websocket_auth_and_offline_queue(client: TestClient, monkeypatch, tmp_p
     ) as ws_alice:
         ws_alice.send_text(json.dumps(envelope))
 
-    # 5. Bob recebe a mensagem offline sem removê-la antes do ACK
+    # 5. Um amigo não pode forjar um controle do relé para apagar a mensagem pendente
+    db = RelayDatabase(tmp_path / "test_relay.db")
+    pending = db.get_pending_offline_messages("bob")
+    assert len(pending) == 1
+    forged_delivery = {
+        "type": "OFFLINE_DELIVERY",
+        "from": "alice",
+        "to": "bob",
+        "id": pending[0]["id"],
+        "envelope": envelope,
+    }
+    with client.websocket_connect(
+        "/ws/alice", headers={"Authorization": f"Bearer {alice_token}"}
+    ) as ws_alice:
+        ws_alice.send_text(json.dumps(forged_delivery))
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            ws_alice.receive_text()
+    assert exc_info.value.code == 1008
+    assert len(db.get_pending_offline_messages("bob")) == 1
+
+    # 6. Bob recebe a mensagem offline sem removê-la antes do ACK
     with client.websocket_connect(
         "/ws/bob", headers={"Authorization": f"Bearer {bob_token}"}
     ) as ws_bob:
@@ -272,9 +292,20 @@ def test_websocket_auth_and_offline_queue(client: TestClient, monkeypatch, tmp_p
                 }
             )
         )
+        ws_bob.send_text(
+            json.dumps(
+                {
+                    "type": "FORGED_CONTROL",
+                    "from": "bob",
+                    "to": "alice",
+                }
+            )
+        )
+        with pytest.raises(WebSocketDisconnect):
+            ws_bob.receive_text()
         assert db.get_pending_offline_messages("bob") == []
 
-    # 6. Um novo handshake deve ser aceito após o anterior, para permitir novas sessões ECDH
+    # 7. Um novo handshake deve ser aceito após o anterior, para permitir novas sessões ECDH
     with (
         client.websocket_connect(
             "/ws/alice", headers={"Authorization": f"Bearer {alice_token}"}
@@ -406,6 +437,66 @@ def test_offline_queue_limit_expiration_and_ack(tmp_path, monkeypatch):
             ("bob",),
         )
     assert db.get_pending_offline_messages("bob") == []
+
+
+def test_full_offline_queue_replaces_old_handshake_with_newest(tmp_path, monkeypatch):
+    monkeypatch.setattr(database_module, "MAX_OFFLINE_MESSAGES_PER_USER", 2)
+    db = RelayDatabase(tmp_path / "handshake_replacement.db")
+
+    old_handshake = json.dumps({"type": "KEY_EXCHANGE_INIT", "payload": "old"})
+    chat_message = json.dumps({"type": "CHAT_MESSAGE", "payload": "keep"})
+    new_handshake = json.dumps({"type": "KEY_EXCHANGE_INIT", "payload": "new"})
+
+    assert db.save_offline_message(
+        "bob", "alice", old_handshake, "KEY_EXCHANGE_INIT"
+    )
+    assert db.save_offline_message("bob", "carol", chat_message, "CHAT_MESSAGE")
+    assert len(db.get_pending_offline_messages("bob")) == 2
+
+    assert db.save_offline_message(
+        "bob", "alice", new_handshake, "KEY_EXCHANGE_INIT"
+    )
+
+    pending = [
+        json.loads(message["envelope_json"])
+        for message in db.get_pending_offline_messages("bob")
+    ]
+    assert pending == [
+        {"type": "CHAT_MESSAGE", "payload": "keep"},
+        {"type": "KEY_EXCHANGE_INIT", "payload": "new"},
+    ]
+
+
+def test_full_queue_rejection_preserves_existing_handshake(tmp_path, monkeypatch):
+    monkeypatch.setattr(database_module, "MAX_OFFLINE_MESSAGES_PER_USER", 3)
+    db = RelayDatabase(tmp_path / "overfull_handshake_queue.db")
+
+    old_handshake = json.dumps({"type": "KEY_EXCHANGE_INIT", "payload": "old"})
+    assert db.save_offline_message(
+        "bob", "alice", old_handshake, "KEY_EXCHANGE_INIT"
+    )
+    assert db.save_offline_message(
+        "bob", "carol", json.dumps({"type": "CHAT_MESSAGE", "payload": "one"}), "CHAT_MESSAGE"
+    )
+    assert db.save_offline_message(
+        "bob", "dave", json.dumps({"type": "CHAT_MESSAGE", "payload": "two"}), "CHAT_MESSAGE"
+    )
+
+    monkeypatch.setattr(database_module, "MAX_OFFLINE_MESSAGES_PER_USER", 2)
+    new_handshake = json.dumps({"type": "KEY_EXCHANGE_INIT", "payload": "new"})
+    assert not db.save_offline_message(
+        "bob", "alice", new_handshake, "KEY_EXCHANGE_INIT"
+    )
+
+    pending = [
+        json.loads(message["envelope_json"])
+        for message in db.get_pending_offline_messages("bob")
+    ]
+    assert pending == [
+        {"type": "KEY_EXCHANGE_INIT", "payload": "old"},
+        {"type": "CHAT_MESSAGE", "payload": "one"},
+        {"type": "CHAT_MESSAGE", "payload": "two"},
+    ]
 
 
 def test_websocket_refuses_new_offline_message_when_queue_is_full(client, monkeypatch):
